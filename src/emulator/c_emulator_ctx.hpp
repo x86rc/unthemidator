@@ -41,8 +41,10 @@ public:
 
     struct s_file_handle {
         const std::vector<uint8_t> *m_data = nullptr;
+
         uint64_t m_size = 0;
         uint32_t m_protection = 0;
+
         bool m_is_mapping = false;
     };
 
@@ -123,8 +125,9 @@ public:
     void return_from_call(uint32_t arg_count);
 
     [[nodiscard]] bool is_stopped() const { return m_stop_requested; }
-    void set_stop_on_import(const bool enabled) { m_stop_on_import = enabled; }
     [[nodiscard]] bool stops_on_import() const { return m_stop_on_import; }
+
+    void set_stop_on_import(const bool enabled) { m_stop_on_import = enabled; }
 
     void run(uint64_t start, uint64_t end = 0, std::function<code_callback_t> on_code = nullptr,
         std::function<mem_callback_t> on_mem = nullptr);
@@ -138,7 +141,7 @@ public:
 
     bool free_storage(uint64_t address);
     bool free_heap(uint64_t address);
-    uint64_t allocate_virtual(uint64_t address, uint64_t size, uint32_t type);
+    uint64_t allocate_virtual(uint64_t address, uint64_t size);
     bool free_virtual(uint64_t address, uint64_t size, uint32_t type);
 
     void initialize_windows_ldr() const;
