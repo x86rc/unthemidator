@@ -131,7 +131,7 @@ std::vector<uint8_t> pe_utils::create_dummy_dll(const e_architecture architectur
     const auto nt_size = is_64bit ? sizeof(s_nt_headers_64) : sizeof(s_nt_headers_32);
     const auto headers_size = align_up(k_nt_offset + nt_size + 2 * sizeof(s_section_header), k_file_alignment);
 
-    if (image_size > 0x100000 || headers_size > k_text_rva) {
+    if (image_size > 30000000 || headers_size > k_text_rva) {
         throw std::runtime_error("dummy PE: invalid image layout");
     }
 

@@ -100,8 +100,8 @@ void c_themida_unpacker::decompress_bin() {
     std::vector<uint8_t> decompressed_dump{};
     decompressed_dump.resize(m_memory_manager->get_image_size());
 
-    const auto last_err = uc_mem_read(m_emulator_ctx->get_uc(), m_memory_manager->get_image_base(), decompressed_dump.data(),
-        decompressed_dump.size());
+    const auto last_err = uc_mem_read(m_emulator_ctx->get_uc(), m_memory_manager->get_image_base(),
+        decompressed_dump.data(), decompressed_dump.size());
 
     if (last_err != UC_ERR_OK) {
         throw std::runtime_error("decompress bin: failed to read emulator memory: " + std::to_string(last_err));

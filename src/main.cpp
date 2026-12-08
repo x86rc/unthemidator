@@ -13,14 +13,22 @@
 #include "unpacker/c_themida_unpacker.hpp"
 #include "pe/c_pe_builder.hpp"
 
-int main(int argc, char *argv[]) {
+namespace {
+
     struct s_cli_options : s_unpacker_options {
         std::string m_output_path;
         std::string m_imports_path;
         std::string m_vms_path;
         std::string m_license_path;
+        std::string m_unpacked_runtime_output_path;
+
         bool m_skip_startup = false;
-    } options{};
+    };
+
+}
+
+int main(int argc, char *argv[]) {
+    s_cli_options options{};
 
     std::string input_path;
     std::vector<uint8_t> license_file{};
@@ -34,15 +42,16 @@ int main(int argc, char *argv[]) {
 
             if (!positional_only && (arg == "--help" || arg == "-h")) {
                 std::cout << "Usage: unthemidator [options] <path_to_binary>\n"
-                    "  --out-file <path>      Output PE (default: <name>.unpacked.<extension>)\n"
-                    "  --imports-file <path> Imports JSON (default: <name>.imports.json)\n"
-                    "  --vms-file <path>     VM entries JSON (default: <name>.vms.json)\n"
-                    "  --license-file <path> WinLicense protected application's license file (usually .dat)\n"
-                    "  --vm-depth <0..65535> Virtualization layers to explore (default: 0)\n"
-                    "  --no-imp             Skip imports lookup\n"
-                    "  --no-startup         Only unpack the initial boot stage\n"
-                    "  --no-vm-lookup       Skip virtual machines lookup\n"
-                    "  --no-loader          Skip fixer loader generation\n";
+                    "  --out-file <path>        Output PE (default: <name>.unpacked.<extension>)\n"
+                    "  --imports-file <path>    Imports JSON (default: <name>.imports.json)\n"
+                    "  --vms-file <path>        VM entries JSON (default: <name>.vms.json)\n"
+                    "  --license-file <path>    WinLicense protected application's license file (usually .dat)\n"
+                    "  --vm-depth <0..65535>    Virtualization layers to explore (default: 0)\n"
+                    "  --no-imp                 Skip imports lookup\n"
+                    "  --no-startup             Only unpack the initial boot stage\n"
+                    "  --no-vm-lookup           Skip virtual machines lookup\n"
+                    "  --no-loader              Skip fixer loader generation\n"
+                    "  --out-rt-loader <path>   Output post-boot pre-loader stage PE (first unpacking stage result)\n";
                 return 0;
             }
 
@@ -52,7 +61,7 @@ int main(int argc, char *argv[]) {
             }
 
             if (!positional_only && (arg == "--out-file" || arg == "--imports-file" || arg == "--vms-file" ||
-                arg == "--vm-depth" || arg == "--license-file")) {
+                arg == "--vm-depth" || arg == "--license-file" || arg == "--out-rt-loader")) {
                 if (++i == argc || !argv[i][0] || std::string_view(argv[i]).starts_with("--")) {
                     throw std::runtime_error("missing value for " + arg);
                 }
@@ -67,6 +76,8 @@ int main(int argc, char *argv[]) {
                     options.m_vms_path = value;
                 } else if (arg == "--license-file") {
                     options.m_license_path = value;
+                } else if (arg == "--out-rt-loader") {
+                    options.m_unpacked_runtime_output_path = value;
                 } else {
                     uint16_t depth = 0;
 
@@ -150,7 +161,7 @@ int main(int argc, char *argv[]) {
                 throw std::runtime_error("failed to read license file: " + options.m_license_path);
             }
 
-            license_file.resize(size);
+            license_file.resize(static_cast<uint32_t>(size));
             license.seekg(0);
 
             if (!license_file.empty() && !license.read(reinterpret_cast<char*>(license_file.data()), size)) {
@@ -347,6 +358,8 @@ int main(int argc, char *argv[]) {
                     { "OpenThreadToken", { hooks::dummy_true_function, 4 } },
                     { "RegOpenKeyA", { hooks::dummy_true_function, 3 } },
                     { "RegOpenKeyW", { hooks::dummy_true_function, 3 } },
+                    { "RegQueryInfoKeyA", { hooks::dummy_true_function, 12 } },
+                    { "RegQueryInfoKeyW", { hooks::dummy_true_function, 12 } },
                     { "RegCreateKeyExA", { hooks::dummy_true_function, 9 } },
                     { "RegCreateKeyExW", { hooks::dummy_true_function, 9 } },
                     { "RegSetValueExA", { hooks::dummy_true_function, 6 } },
@@ -435,7 +448,21 @@ int main(int argc, char *argv[]) {
 
     // decompress binary (if it's compressed)
     try {
-       unpacker->decompress_bin();
+        unpacker->decompress_bin();
+
+        // save decompressed Themida loader when requested
+        if (!options.m_unpacked_runtime_output_path.empty()) {
+            const auto &decompressed_bin = memory_manager->get_mapped_image();
+
+            std::ofstream rt_out(options.m_unpacked_runtime_output_path, std::ios::binary);
+            rt_out.write(reinterpret_cast<const char*>(decompressed_bin.data()),
+                static_cast<std::streamsize>(decompressed_bin.size()));
+            rt_out.close();
+
+            std::cout << "[unthemidator] saved decompressed loader bin to " << options.m_unpacked_runtime_output_path <<
+                ", size=" << decompressed_bin.size() << " bytes, image_base=0x" <<
+                    std::hex << memory_manager->get_image_base() << std::dec << std::endl;
+        }
     } catch (std::runtime_error &e) {
         std::cerr << "[unthemidator] failed to decompress binary: " << e.what() << std::endl;
 
