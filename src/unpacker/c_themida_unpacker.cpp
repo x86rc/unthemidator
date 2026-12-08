@@ -300,6 +300,11 @@ void c_themida_unpacker::startup() {
                 continue;
             }
 
+            // IAT entry can only belong to a non-executable section
+            if (m_pe_image->is_rva_in_executable_section(addr - m_memory_manager->get_image_base())) {
+                continue;
+            }
+
             if (recover_import(addr)) {
                 continue;
             }
@@ -925,7 +930,8 @@ bool c_themida_unpacker::recover_import(const uint64_t entry_address) {
         }
 
         // disassemble potential import call stub
-        const auto disassembled = m_disassembler->disassemble(final_value - m_memory_manager->get_image_base());
+        const auto disassembled = m_disassembler->disassemble(
+            static_cast<uint32_t>(final_value - m_memory_manager->get_image_base()));
 
         if (!disassembled) {
             return false;
