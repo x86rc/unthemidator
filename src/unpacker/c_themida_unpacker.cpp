@@ -246,7 +246,7 @@ void c_themida_unpacker::startup() {
         }
     } catch (std::runtime_error &) {
         // only throw if there are no OEP candidates
-        if (m_called_addresses.empty()) {
+        if (m_called_addresses.empty() && m_unpacked_region_count.load() > 0) {
             throw;
         }
     }
@@ -257,14 +257,23 @@ void c_themida_unpacker::startup() {
     m_emulator_ctx->free_storage(return_address);
     m_emulator_ctx->set_x86_reg_value(sp_reg, original_sp);
 
-    if (m_called_addresses.empty()) {
-        throw std::runtime_error("failed to find startup entry calls");
+    // if no regions (sections) were unpacked, we've been analyzing virtualized EP binary and not unpacker loader
+    if (!m_unpacked_region_count.load()) {
+        m_called_addresses.clear();
     }
 
-    m_real_entry_address = m_called_addresses.back();
-    m_called_addresses.pop_back();
+    if (!m_called_addresses.empty()) {
+        m_real_entry_address = m_called_addresses.back();
+        m_called_addresses.pop_back();
 
-    std::cout << "[unthemidator][runtime] OEP found - 0x" << std::hex << m_real_entry_address << std::dec << std::endl;
+        std::cout << "[unthemidator][runtime] OEP found - 0x" << std::hex << m_real_entry_address << std::dec << std::endl;
+    } else {
+        if (m_unpacked_region_count.load() > 0) {
+            throw std::runtime_error("failed to find startup entry calls");
+        }
+
+        m_real_entry_address = m_pe_image->get_entry_rva() + m_memory_manager->get_image_base();
+    }
 
     // restore vm enters' prologues after TLS callbacks and OEP lookup end
     for (const auto &trampoline : m_vm_trampolines) {
@@ -401,6 +410,8 @@ void c_themida_unpacker::on_region_save(const uint64_t address, const uint32_t s
 
     std::cout << "[unthemidator][runtime] saved unpacked region (section): 0x" << std::hex << address <<
         " -> 0x" << (address + size) << std::dec << std::endl;
+
+    ++m_unpacked_region_count;
 }
 
 void c_themida_unpacker::on_region_made_writable(const uint64_t address, const uint32_t size) {
@@ -823,6 +834,7 @@ void c_themida_unpacker::find_vm_trampolines(const uint64_t base_address, const 
                 .m_trampoline_address = base_address + i,
                 .m_vm_enter_address = target_va,
                 .m_is_packed = false,
+                .m_vm_version = get_themida_version(), // can be improved: theoretically, same binary can have multiple entries obfuscated with diff versions of CV
             });
 
             continue;
@@ -890,6 +902,7 @@ void c_themida_unpacker::find_vm_trampolines(const uint64_t base_address, const 
             .m_vm_enter_address = target_va,
             .m_is_packed = call_count >= 2,
             .m_dispatch_address = dispatch_address.value(),
+            .m_vm_version = get_themida_version(), // can be improved: theoretically, same binary can have multiple entries obfuscated with diff versions of CV
         });
     }
 }

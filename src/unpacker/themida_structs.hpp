@@ -22,6 +22,8 @@ struct s_themida_vm_trampoline {
 
     bool m_is_packed;
     uint64_t m_dispatch_address = 0;
+
+    std::string m_vm_version{};
 };
 
 struct s_themida_recovered_import {

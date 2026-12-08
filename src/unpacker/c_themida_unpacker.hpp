@@ -77,6 +77,8 @@ private:
     std::unordered_map<uint64_t, uint64_t> m_updated_pointers{};
 
     std::vector<s_themida_recovered_import> m_recovered_imports{};
+
+    std::atomic<uint32_t> m_unpacked_region_count = 0;
 };
 
 #endif //UNTHEMIDATOR_C_THEMIDA_UNPACKER_HPP

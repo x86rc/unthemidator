@@ -537,6 +537,7 @@ int main(int argc, char *argv[]) {
                 { "trampoline_address", entry.m_trampoline_address },
                 { "vm_enter_address", entry.m_vm_enter_address },
                 { "is_packed", entry.m_is_packed },
+                { "engine_version", entry.m_vm_version },
             });
         }
 
