@@ -47,6 +47,22 @@ private:
     void find_vm_trampolines(uint64_t base_address, const std::vector<uint8_t> &region, bool allow_stealth);
     bool recover_import(uint64_t entry_address);
 
+    // MagicMida-style IAT recovery (implemented in c_themida_unpacker_iat.cpp): the import
+    // table is located by what its entries contain, not by who wrote them, so the slots
+    // Themida virtualises completely - which nothing ever writes to - are recovered as well
+    [[nodiscard]] std::vector<uint64_t> find_iat_slots() const;
+
+    [[nodiscard]] std::vector<uint8_t> read_memory_range(uint64_t address, size_t size) const;
+    [[nodiscard]] uint64_t read_iat_slot(uint64_t address) const;
+    [[nodiscard]] bool is_api_entry_address(uint64_t address) const;
+    [[nodiscard]] bool is_import_stub_address(uint64_t address) const;
+    [[nodiscard]] bool is_iat_slot(uint64_t address) const;
+
+    [[nodiscard]] std::vector<uint64_t> find_iat_reference_slots() const;
+    [[nodiscard]] std::vector<uint64_t> find_bound_iat_slots() const;
+    [[nodiscard]] std::vector<uint64_t> scan_api_address_runs() const;
+    [[nodiscard]] std::pair<uint64_t, uint64_t> expand_iat_run(uint64_t seed) const;
+
     std::shared_ptr<c_pe_image> m_pe_image;
     std::shared_ptr<c_emulator_ctx> m_emulator_ctx;
     std::shared_ptr<c_memory_manager> m_memory_manager;

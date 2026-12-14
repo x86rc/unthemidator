@@ -2,6 +2,7 @@
 #define UNTHEMIDATOR_EMULATOR_CTX_HPP
 
 #include <unicorn/unicorn.h>
+#include <filesystem>
 #include <functional>
 #include <optional>
 #include <unordered_set>
@@ -51,6 +52,9 @@ public:
     };
 
     void set_file_sources(const std::string &input_name, const std::string &license_name, std::vector<uint8_t> license);
+
+    // directory of the protected executable; searched for modules the catalog lacks
+    [[nodiscard]] const std::filesystem::path &get_input_directory() const { return m_input_directory; }
 
     uint64_t open_file(const std::string &path);
     uint64_t create_file_mapping(uint64_t handle, uint64_t size, uint32_t protection);
@@ -132,6 +136,7 @@ public:
     void return_from_call(uint32_t arg_count);
 
     [[nodiscard]] bool is_stopped() const { return m_stop_requested; }
+    void clear_stop() { m_stop_requested = false; }
     [[nodiscard]] bool stops_on_import() const { return m_stop_on_import; }
 
     void set_stop_on_import(const bool enabled) { m_stop_on_import = enabled; }
@@ -200,6 +205,7 @@ private:
     uint64_t m_next_handle = 0x10000;
 
     std::unordered_map<std::string, const std::vector<uint8_t>*> m_file_sources{};
+    std::filesystem::path m_input_directory{};
 
     std::vector<uint8_t> m_license_file{};
     std::unordered_map<uint64_t, s_file_handle> m_file_handles{};

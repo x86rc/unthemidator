@@ -26,6 +26,13 @@ public:
         std::string name{};
     };
 
+    // one entry per IAT slot; unlike get_imports(), duplicate function names are preserved
+    struct s_import_slot {
+        std::string m_module;
+        std::string m_function;
+        uint64_t m_slot_va;
+    };
+
     explicit c_pe_image(std::span<const std::uint8_t> bytes);
 
     [[nodiscard]] uint64_t get_image_base() const;
@@ -43,6 +50,7 @@ public:
     [[nodiscard]] const std::vector<s_export>& get_exports() const;
     [[nodiscard]] const std::vector<s_section>& get_sections() const;
     [[nodiscard]] const std::unordered_map<std::string, std::unordered_map<std::string, uint64_t>>& get_imports() const;
+    [[nodiscard]] const std::vector<s_import_slot>& get_import_slots() const;
 private:
     void parse();
 
@@ -68,6 +76,7 @@ private:
     std::vector<s_export> m_exports;
 
     std::unordered_map<std::string, std::unordered_map<std::string, uint64_t>> m_imports{};
+    std::vector<s_import_slot> m_import_slots{};
 };
 
 #endif //UNTHEMIDATOR_C_PE_FILE_HPP

@@ -292,6 +292,7 @@ void c_emulator_ctx::set_file_sources(const std::string &input_name, const std::
     m_file_sources.clear();
     m_license_file = std::move(license);
     m_file_sources.emplace(input, &get_original_file_mapping());
+    m_input_directory = std::filesystem::path(input_name).parent_path();
 
     if (!license_name.empty()) {
         m_file_sources.emplace(license_file, &m_license_file);

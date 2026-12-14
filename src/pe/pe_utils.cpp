@@ -1,6 +1,7 @@
 #include "pe_utils.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <ranges>
 #include <stdexcept>
 #include <unordered_set>
@@ -25,6 +26,26 @@ namespace {
 
     uint32_t align_up(const uint64_t value, const uint32_t alignment) {
         return checked_u32((value + alignment - 1) / alignment * alignment);
+    }
+
+    // A real module orders its export name pointers the way the NT loader compares them, that is
+    // regardless of case. Sorters written against that order (Themida looks an API up with a
+    // binary search) read the wrong export out of a table that is merely ASCII ordered, because
+    // there every name starting with an upper case letter runs before a lower case one
+    bool export_name_less(const std::pair<std::string, uint16_t> &lhs,
+        const std::pair<std::string, uint16_t> &rhs) {
+        const auto upper = [](const char c) {
+            return static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        };
+
+        if (std::ranges::lexicographical_compare(lhs.first | std::views::transform(upper),
+            rhs.first | std::views::transform(upper))) {
+            //
+            return true;
+        }
+
+        return !std::ranges::lexicographical_compare(rhs.first | std::views::transform(upper),
+            lhs.first | std::views::transform(upper)) && lhs.second < rhs.second;
     }
 
     template<typename T>
@@ -118,7 +139,7 @@ std::vector<uint8_t> pe_utils::create_dummy_dll(const e_architecture architectur
         named_exports.emplace_back(name, ordinal);
     }
 
-    std::ranges::sort(named_exports);
+    std::ranges::sort(named_exports, export_name_less);
 
     std::vector<uint32_t> name_offsets;
     name_offsets.reserve(named_count);

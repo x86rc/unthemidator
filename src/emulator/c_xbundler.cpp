@@ -9,6 +9,7 @@
 #include "c_emulator_ctx.hpp"
 #include "c_imports.hpp"
 #include "xbundler_utils.hpp"
+#include "../helpers/utils.hpp"
 #include "../memory/c_memory_manager.hpp"
 #include "../pe/c_pe_image.hpp"
 
@@ -24,6 +25,43 @@ namespace {
 
         file.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
         return file.good();
+    }
+
+    // A runtime that hooks the file APIs answers for ordinary files as well, so a harvest run
+    // against it also hands back the files sitting next to the protected one. Only a file the
+    // operating system cannot find is payload of the container: a byte-identical copy has to
+    // keep the filesystem as its origin, otherwise a module the shell merely loaded would
+    // look like part of the container and end up in the import table
+    bool is_copy_of_a_disk_file(const std::string &file_name, const std::vector<uint8_t> &data,
+        const c_emulator_ctx *emulator_ctx) {
+        const auto &input_directory = emulator_ctx->get_input_directory();
+
+        const std::array directories = emulator_ctx->get_arch() == e_architecture::k_x86 ?
+            std::array{input_directory, std::filesystem::path("C:\\Windows\\SysWOW64"),
+                std::filesystem::path("C:\\Windows\\System32")} :
+            std::array{input_directory, std::filesystem::path("C:\\Windows\\System32"),
+                std::filesystem::path("C:\\Windows\\SysWOW64")};
+
+        for (const auto &directory: directories) {
+            const std::filesystem::path path = directory / file_name;
+
+            std::error_code error;
+            const auto size = std::filesystem::file_size(path, error);
+
+            if (error || size != data.size()) {
+                //
+                continue;
+            }
+
+            const auto disk_data = utils::read_file(path.string());
+
+            if (disk_data == data) {
+                //
+                return true;
+            }
+        }
+
+        return false;
     }
 
     class c_image_execution_guard {
@@ -287,6 +325,16 @@ uint64_t c_xbundler::try_load_module(const std::string &module_name) {
 
         if (data.empty()) {
             m_failed_modules.insert(key);
+            m_harvesting = false;
+            return 0;
+        }
+
+        // the service answered, but with a file the operating system has anyway: leave it to
+        // the module paths that read it from disk so it is not mistaken for bundled payload
+        if (is_copy_of_a_disk_file(file_name, data, m_emulator_ctx)) {
+            std::cout << "[unthemidator][xbundler] " << file_name <<
+                " is a file from the disk and not a bundled one" << std::endl;
+
             m_harvesting = false;
             return 0;
         }

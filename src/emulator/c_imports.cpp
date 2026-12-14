@@ -33,7 +33,7 @@ c_imports::c_imports(c_emulator_ctx *emulator_ctx) : m_emulator_ctx(emulator_ctx
     }
 }
 
-uint64_t c_imports::load_module(std::string module_name) {
+uint64_t c_imports::load_module(std::string module_name, const bool allow_modules_cache) {
     std::ranges::transform(module_name, module_name.begin(), [](const unsigned char c) {
         return std::tolower(c);
     });
@@ -45,18 +45,12 @@ uint64_t c_imports::load_module(std::string module_name) {
     std::shared_ptr<c_pe_image> pe_image = nullptr;
     std::vector<s_dummy_export> exports = {};
 
-    // if the module exists in local directory, load it from there
-    if (std::filesystem::exists("modules/" + module_name)) {
-        pe_image = std::make_shared<c_pe_image>(utils::read_file("modules/" + module_name));
-    }
-
+    // catalog first: exports resolve to stubs served by registered hooks, the controlled
+    // path; real images are only used for modules the catalog lacks
     const std::string catalog_name = m_emulator_ctx->get_arch() == e_architecture::k_x86 ?
         "catalog_32.json" : "catalog.json";
 
-    // fallback to resolving from catalog
-    const auto catalog_ptr = pe_image ? nullptr : get_catalog(catalog_name);
-
-    if (catalog_ptr) {
+    if (const auto catalog_ptr = get_catalog(catalog_name)) {
         const auto &catalog = *catalog_ptr;
 
         // resolve api set (if applicable)
@@ -82,14 +76,18 @@ uint64_t c_imports::load_module(std::string module_name) {
         }
     }
 
+    // real image from the modules/ directory (xbundler harvest cache or user-provided)
+    if (allow_modules_cache && exports.empty() && std::filesystem::exists("modules/" + module_name)) {
+        pe_image = std::make_shared<c_pe_image>(utils::read_file("modules/" + module_name));
+    }
+
     if (!pe_image && exports.empty()) {
         return 0;
     }
 
-    uint64_t original_image_base = 0x1000000;
-
     if (pe_image) {
         exports.reserve(pe_image->get_exports().size());
+
         for (const auto &pe_export : pe_image->get_exports()) {
             exports.push_back(s_dummy_export{
                 .m_name = pe_export.m_name,
@@ -98,9 +96,94 @@ uint64_t c_imports::load_module(std::string module_name) {
                 .m_entry_address = 0,
             });
         }
-
-        original_image_base = pe_image->get_image_base();
     }
+
+    return map_module(module_name, pe_image, exports);
+}
+
+// loads a real image for a module the catalog lacks: the protected executable's own
+// directory first, then the host system directories (Windows loader search order)
+uint64_t c_imports::load_module_from_disk(std::string module_name) {
+    std::ranges::transform(module_name, module_name.begin(), [](const unsigned char c) {
+        return std::tolower(c);
+    });
+
+    if (const auto module = m_module_addresses.find(module_name); module != m_module_addresses.end()) {
+        return module->second;
+    }
+
+    std::vector<std::pair<std::filesystem::path, bool>> candidates;
+
+    // the second member tells the file's own directory apart from the host system ones
+    const auto add_candidate = [&candidates](const std::filesystem::path &directory, const std::string &name,
+        const bool from_own_directory) {
+        if (directory.empty()) {
+            return;
+        }
+
+        auto path = directory / name;
+        candidates.emplace_back(path, from_own_directory);
+
+        if (!path.has_extension()) {
+            path.replace_extension(".dll");
+            candidates.emplace_back(path, from_own_directory);
+        }
+    };
+
+    add_candidate(m_emulator_ctx->get_input_directory(), module_name, true);
+
+    // a 32-bit guest's System32 is SysWOW64 on 64-bit Windows
+    const std::array system_directories = m_emulator_ctx->get_arch() == e_architecture::k_x86 ?
+        std::array{"C:\\Windows\\SysWOW64", "C:\\Windows\\System32"} :
+        std::array{"C:\\Windows\\System32", "C:\\Windows\\SysWOW64"};
+
+    for (const auto *directory : system_directories) {
+        add_candidate(std::filesystem::path(directory), module_name, false);
+    }
+
+    for (const auto &[path, from_own_directory] : candidates) {
+        if (!std::filesystem::exists(path)) {
+            continue;
+        }
+
+        try {
+            auto pe_image = std::make_shared<c_pe_image>(utils::read_file(path.string()));
+
+            std::vector<s_dummy_export> exports;
+            exports.reserve(pe_image->get_exports().size());
+
+            for (const auto &pe_export : pe_image->get_exports()) {
+                exports.push_back(s_dummy_export{
+                    .m_name = pe_export.m_name,
+                    .m_module = module_name,
+                    .m_ordinal = pe_export.m_ordinal,
+                    .m_entry_address = 0,
+                });
+            }
+
+            const auto image_base = map_module(module_name, pe_image, exports);
+
+            if (from_own_directory) {
+                m_own_directory_modules.insert(module_name);
+            }
+
+            std::cout << "[unthemidator][imports] loaded module from disk: " << path.string() <<
+                " -> 0x" << std::hex << image_base << std::dec << std::endl;
+
+            return image_base;
+        } catch (const std::exception &e) {
+            std::cerr << "[unthemidator][imports] failed to load module from " << path.string() <<
+                ": " << e.what() << std::endl;
+        }
+    }
+
+    return 0;
+}
+
+uint64_t c_imports::map_module(const std::string &module_name, const std::shared_ptr<c_pe_image> &pe_image,
+    std::vector<s_dummy_export> &exports) {
+    //
+    const uint64_t original_image_base = pe_image ? pe_image->get_image_base() : 0x1000000;
 
     // create dummy DLL with export descriptors only
     const auto dummy = pe_utils::create_dummy_dll(m_emulator_ctx->get_arch(),
@@ -246,4 +329,36 @@ bool c_imports::is_module_address(const uint64_t address) const {
     }
 
     return false;
+}
+
+std::vector<std::pair<uint64_t, uint64_t>> c_imports::get_module_ranges() const {
+    const auto memory_manager = m_emulator_ctx->get_memory_manager();
+
+    std::vector<std::pair<uint64_t, uint64_t>> ranges;
+    ranges.reserve(m_modules.size());
+
+    for (const auto &[module_base, module_name] : m_modules) {
+        const auto size = memory_manager ? memory_manager->get_region_size(module_base) : 0;
+        ranges.emplace_back(module_base, module_base + (size ? size : 0x100000));
+    }
+
+    return ranges;
+}
+
+bool c_imports::is_importable_module(const std::string &module_name) const {
+    // the import table of the unpacked file is only meaningful for the modules a loader can
+    // find on its own; what the shell pulled out of the directory of the protected file is
+    // the shell's own business, and an entry naming one of those modules would be a binding
+    // the shell made at runtime, not an import the file has
+    if (m_own_directory_modules.empty()) {
+        //
+        return true;
+    }
+
+    auto lowered = module_name;
+    std::ranges::transform(lowered, lowered.begin(), [](const unsigned char c) {
+        return std::tolower(c);
+    });
+
+    return !m_own_directory_modules.contains(lowered);
 }
