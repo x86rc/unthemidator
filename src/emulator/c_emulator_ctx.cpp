@@ -972,8 +972,10 @@ uint64_t c_emulator_ctx::call_guest(const uint64_t address, const std::vector<ui
         m_call_returned = false;
 
         const auto sp_reg = is_x86 ? UC_X86_REG_ESP : UC_X86_REG_RSP;
+        // x64 keeps the shadow space and the arguments past the fourth above the return address, so
+        // the same headroom is left above the frame as on x86; without it they land in the next region
         const auto sp = is_x86 ? stack + k_stack_size - 0x100 :
-            ((stack + k_stack_size) & ~0xFULL) - 0x28;
+            ((stack + k_stack_size - 0x100) & ~0xFULL) - 0x28;
 
         set_x86_reg_value(sp_reg, sp);
 
@@ -1189,8 +1191,13 @@ uint64_t c_emulator_ctx::allocate_virtual(const uint64_t address, const uint64_t
 
     auto entry = m_virtual_allocations.upper_bound(address);
 
-    if (entry == m_virtual_allocations.begin()) {
-        return 0;
+    const auto inside_allocation = entry != m_virtual_allocations.begin() && [&entry, address] {
+        const auto previous = std::prev(entry);
+        return address - previous->first < previous->second.m_committed_pages.size() * 0x1000;
+    }();
+
+    if (!inside_allocation) {
+        return reserve_virtual(address, size);
     }
 
     --entry;
@@ -1198,7 +1205,7 @@ uint64_t c_emulator_ctx::allocate_virtual(const uint64_t address, const uint64_t
     const auto capacity = entry->second.m_committed_pages.size() * 0x1000;
     const auto offset = address - entry->first;
 
-    if (offset >= capacity || size > capacity - offset) {
+    if (size > capacity - offset) {
         return 0;
     }
 
@@ -1226,6 +1233,32 @@ uint64_t c_emulator_ctx::allocate_virtual(const uint64_t address, const uint64_t
     }
 
     return entry->first + first_page * 0x1000;
+}
+
+// A request for a fixed address nothing owns yet. Windows rounds a new reservation down to the
+// allocation granularity and fails when the range is taken; programs use this to look for a free
+// spot (the XBundler hooks do, for a trampoline within reach of a 32-bit displacement).
+uint64_t c_emulator_ctx::reserve_virtual(const uint64_t address, const uint64_t size) {
+    const auto base = address & ~0xFFFFULL;
+
+    if (address > UINT64_MAX - size - 0x1000) {
+        return 0;
+    }
+
+    const auto length = page_up(address + size, 0x1000) - base;
+
+    if (!m_memory_manager->allocate_fixed(base, length)) {
+        return 0;
+    }
+
+    if (uc_mem_map(m_uc, base, length, UC_PROT_ALL) != UC_ERR_OK) {
+        m_memory_manager->free_region(base);
+        return 0;
+    }
+
+    m_virtual_allocations.emplace(base, s_virtual_allocation{std::vector<bool>(length / 0x1000, true)});
+
+    return base;
 }
 
 bool c_emulator_ctx::free_virtual(const uint64_t address, const uint64_t size, const uint32_t type) {
