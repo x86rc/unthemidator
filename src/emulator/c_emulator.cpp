@@ -244,9 +244,12 @@ uc_engine* c_emulator::create_uc_engine() const {
             throw std::runtime_error("emulator: unsupported architecture");
     }
 
-    // map virtual addresses to physical addresses to allow custom virtual regions mapping
-    if (uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL)) {
-        throw std::runtime_error("failed to set TLB to virtual");
+    // Use the CPU's own MMU. Paging is disabled (CR0.PG = 0), so guest virtual addresses map 1:1 to
+    // the addresses passed to uc_mem_map, exactly like UC_TLB_VIRTUAL without a TLB_FILL hook. Unlike
+    // UC_TLB_VIRTUAL, a fill does not restore the CPU state and grants read/write/exec in one entry,
+    // so alternating reads and writes on one page do not keep evicting each other from the TLB.
+    if (uc_ctl_tlb_mode(uc, UC_TLB_CPU)) {
+        throw std::runtime_error("failed to set TLB mode");
     }
 
     uc_ctl_flush_tlb(uc);
