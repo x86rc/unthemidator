@@ -6,6 +6,7 @@
 namespace hooks {
 
     void get_module_handle(const c_emulator_ctx *ctx);
+    void get_module_handle_w(const c_emulator_ctx *ctx);
     void get_proc_address(const c_emulator_ctx *ctx);
     void create_file_a(c_emulator_ctx *ctx);
     void create_file_w(c_emulator_ctx *ctx);
@@ -37,6 +38,10 @@ namespace hooks {
     void get_token_information(c_emulator_ctx *ctx);
     void get_thread_context(c_emulator_ctx *ctx);
     void create_thread(const c_emulator_ctx *ctx);
+
+    void multi_byte_to_wide_char(c_emulator_ctx *ctx);
+    void wide_char_to_multi_byte(c_emulator_ctx *ctx);
+    void char_lower_w(c_emulator_ctx *ctx);
 
     void message_box_ex_w(const c_emulator_ctx *ctx);
     void message_box_ex_a(const c_emulator_ctx *ctx);

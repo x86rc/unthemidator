@@ -918,8 +918,15 @@ bool c_themida_unpacker::recover_import(const uint64_t entry_address) {
     }
 
     const auto original_value = m_updated_pointers.at(entry_address);
-    const uint64_t final_value = m_pe_image->get_ptr_size() == 4 ? m_emulator_ctx->read<uint32_t>(entry_address).value() :
-        m_emulator_ctx->read<uint64_t>(entry_address).value();
+    const auto final_value_opt = m_pe_image->get_ptr_size() == 4 ?
+        std::optional<uint64_t>(m_emulator_ctx->read<uint32_t>(entry_address)) :
+        m_emulator_ctx->read<uint64_t>(entry_address);
+
+    if (!final_value_opt) {
+        return false;
+    }
+
+    const uint64_t final_value = *final_value_opt;
 
     // if final address corresponds to known import, we can identify the module and the function immediately
     const auto *known_fn = m_emulator_ctx->get_imports()->find_import_by_address(final_value);
@@ -947,8 +954,51 @@ bool c_themida_unpacker::recover_import(const uint64_t entry_address) {
 
         // run the stub until it reaches a known import, without executing the API hook
         try {
+            const auto is_x86 = m_emulator_ctx->get_arch() == e_architecture::k_x86;
+            const auto sp_reg = is_x86 ? UC_X86_REG_ESP : UC_X86_REG_RSP;
+            const auto start_sp = m_emulator_ctx->get_x86_reg_value(sp_reg);
+            const auto image_base = m_memory_manager->get_image_base();
+            const auto image_end = image_base + m_memory_manager->get_image_size();
+
             m_emulator_ctx->run(final_value, 0);
-        } catch (...) {
+
+            // Themida v3 stubs CALL noise APIs (Sleep(0), lstrlenA on a stack pointer) on their way to the real
+            // API; Magicmida's tracer skips them too. That call is not the import: return from it and keep
+            // running the stub. A real import ends the stub with a RET/JMP, so there the stack is at the level
+            // where the stub started, while a CALLed noise API leaves it deeper with a return address inside
+            // the image.
+            constexpr size_t k_max_noise_calls = 32;
+
+            for (size_t skipped = 0; skipped < k_max_noise_calls; ++skipped) {
+                const auto *hit = m_emulator_ctx->get_imports()->find_import_by_address(m_emulator_ctx->get_pc());
+
+                if (!hit || !((hit->m_name == "Sleep" && m_emulator_ctx->get_arg(0) == 0) ||
+                    hit->m_name == "lstrlenA")) {
+                    //
+                    break;
+                }
+
+                const auto sp = m_emulator_ctx->get_x86_reg_value(sp_reg);
+                const auto return_address = is_x86 ?
+                    std::optional<uint64_t>(m_emulator_ctx->read<uint32_t>(sp)) :
+                    m_emulator_ctx->read<uint64_t>(sp);
+
+                if (sp >= start_sp || !return_address || *return_address < image_base ||
+                    *return_address >= image_end) {
+                    //
+                    break;
+                }
+
+                if (std::getenv("UNTHEMIDATOR_TRACE_IMPORTS")) {
+                    std::cout << "[trace-import] slot rva=0x" << std::hex << (entry_address - image_base) <<
+                        " skipped " << hit->m_name << " called from 0x" << *return_address << std::dec << std::endl;
+                }
+
+                // pop the return address (+ the single stdcall argument on x86), both 8 bytes
+                m_emulator_ctx->set_x86_reg_value(sp_reg, sp + 8ULL);
+                m_emulator_ctx->set_pc(*return_address);
+                m_emulator_ctx->run(*return_address, 0);
+            }        } catch (...) {
             return false;
         }
 

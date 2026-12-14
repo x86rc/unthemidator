@@ -19,6 +19,7 @@ class c_emulator_ctx;
 class c_memory_manager;
 class c_memory;
 class c_themida_unpacker;
+class c_xbundler;
 
 struct s_hooked_function {
     uint64_t m_address; // original address
@@ -37,6 +38,7 @@ public:
 
     [[nodiscard]] std::shared_ptr<c_memory> get_memory() const;
     [[nodiscard]] std::shared_ptr<c_imports> get_imports() const;
+    [[nodiscard]] std::shared_ptr<c_memory_manager> get_memory_manager() const;
     [[nodiscard]] const std::vector<uint8_t>& get_original_file_mapping() const;
 
     struct s_file_handle {
@@ -59,6 +61,9 @@ public:
     void set_themida_unpacker(c_themida_unpacker* unpacker);
     [[nodiscard]] c_themida_unpacker* get_themida_unpacker() const;
 
+    void set_xbundler(c_xbundler *xbundler) { m_xbundler = xbundler; }
+    [[nodiscard]] c_xbundler* get_xbundler() const { return m_xbundler; }
+
     [[nodiscard]] uint64_t get_x86_reg_value(uc_x86_reg reg) const;
     void set_x86_reg_value(uc_x86_reg reg, uint64_t value) const;
 
@@ -71,6 +76,8 @@ public:
 
     void add_mem_hook(uc_hook_type hook_type, std::function<mem_callback_t> callback, uint64_t start_address, uint64_t end_address);
     void remove_mem_hook(uint64_t address);
+
+    void set_mem_hooks_suppressed(const bool suppressed) { m_suppress_mem_hooks = suppressed; }
 
     struct s_process_snapshot {
         uint32_t m_flags = 0, m_process_id = 0, m_index = 0;
@@ -132,6 +139,10 @@ public:
     void run(uint64_t start, uint64_t end = 0, std::function<code_callback_t> on_code = nullptr,
         std::function<mem_callback_t> on_mem = nullptr);
 
+    // Executes a guest function with a private stack and restores the complete
+    // CPU/emulation state afterwards. Used to drive shell-owned routines.
+    [[nodiscard]] uint64_t call_guest(uint64_t address, const std::vector<uint64_t> &args);
+
     [[nodiscard]] uint64_t get_pc() const;
     void set_pc(uint64_t new_pc) const;
 
@@ -161,11 +172,15 @@ private:
     std::map<uint64_t, s_virtual_allocation> m_virtual_allocations{};
 
     static bool fetch_prot_callback(uc_engine *uc, uc_mem_type type, uint64_t address, int size, int64_t value, c_emulator_ctx* ctx);
+    static void mem_hook_callback(uc_engine *uc, uc_mem_type type, uint64_t address, int size, int64_t value, void *cb);
+    static bool mem_hook_fault_callback(uc_engine *uc, uc_mem_type type, uint64_t address, int size, int64_t value, void *cb);
     [[nodiscard]] uc_err emulate(uint64_t start, uint64_t end, size_t count);
 
     std::optional<uint64_t> m_hook_resume;
     bool m_stop_requested = false;
     bool m_stop_on_import = false;
+    bool m_suppress_mem_hooks = false;
+    bool m_call_returned = false;
     size_t m_emulation_depth = 0;
 
     uc_engine *m_uc;
@@ -193,10 +208,12 @@ private:
     uint64_t m_exception_return_address = 0;
 
     c_themida_unpacker *m_themida_unpacker = nullptr;
+    c_xbundler *m_xbundler = nullptr;
 
     struct s_mem_hook {
         uc_hook m_trace{};
         std::function<mem_callback_t> m_hook = nullptr;
+        bool *m_suppressed = nullptr;
     };
 
     std::unordered_map<uint64_t, s_mem_hook> m_mem_hooks{};

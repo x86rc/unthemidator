@@ -1,6 +1,7 @@
 #include <filesystem>
 
 #include "c_emulator_ctx.hpp"
+#include "../memory/c_memory_manager.hpp"
 #include "../helpers/utils.hpp"
 #include "../helpers/json.hpp"
 #include "../pe/c_pe_image.hpp"
@@ -208,6 +209,10 @@ uint64_t c_imports::resolve_import(const uint64_t module_base, const uint16_t or
 }
 
 const s_dummy_export * c_imports::find_import_by_address(const uint64_t address) {
+    if (const auto external = m_external_exports.find(address); external != m_external_exports.end()) {
+        return &external->second;
+    }
+
     const auto entry = m_exports_by_va.find(address);
     if (entry == m_exports_by_va.end()) {
         return nullptr;
@@ -215,4 +220,30 @@ const s_dummy_export * c_imports::find_import_by_address(const uint64_t address)
 
     const auto &[mod_name, fn_name] = entry->second;
     return &m_exports_by_name.at(mod_name).at(fn_name);
+}
+
+void c_imports::register_external_export(const s_dummy_export &entry) {
+    if (!entry.m_entry_address) {
+        return;
+    }
+
+    m_external_exports.insert_or_assign(entry.m_entry_address, entry);
+}
+
+bool c_imports::is_module_address(const uint64_t address) const {
+    const auto memory_manager = m_emulator_ctx->get_memory_manager();
+
+    if (!memory_manager) {
+        return false;
+    }
+
+    for (const auto &[module_base, module_name] : m_modules) {
+        const auto size = memory_manager->get_region_size(module_base);
+
+        if (size && address >= module_base && address - module_base < size) {
+            return true;
+        }
+    }
+
+    return false;
 }

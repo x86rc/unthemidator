@@ -22,13 +22,6 @@ static void mem_callback(uc_engine *uc, const uc_mem_type type, const uint64_t a
     (*static_cast<std::function<mem_callback_t>*>(cb))(uc, type, address, size, value);
 }
 
-static bool mem_fault_callback(uc_engine *uc, const uc_mem_type type, const uint64_t address,
-    const int size, const int64_t value, void* cb) {
-    //
-    mem_callback(uc, type, address, size, value, cb);
-    return false; // The observer does not repair the faulting mapping.
-}
-
 static bool mem_prot_callback(uc_engine*, const uc_mem_type, const uint64_t address, const int size, const int64_t, void*) {
     return !c_memory::overlaps_shared_data(address, static_cast<uint64_t>(size));
 }
@@ -254,6 +247,10 @@ std::shared_ptr<c_imports> c_emulator_ctx::get_imports() const {
     return m_imports;
 }
 
+std::shared_ptr<c_memory_manager> c_emulator_ctx::get_memory_manager() const {
+    return m_memory_manager;
+}
+
 c_themida_unpacker * c_emulator_ctx::get_themida_unpacker() const {
     return m_themida_unpacker;
 }
@@ -409,19 +406,39 @@ void c_emulator_ctx::remove_hook(const uint64_t address) {
     m_hooks.erase(address);
 }
 
+void c_emulator_ctx::mem_hook_callback(uc_engine *uc, const uc_mem_type type, const uint64_t address,
+    const int size, const int64_t value, void *cb) {
+    //
+    const auto hook = static_cast<s_mem_hook*>(cb);
+
+    if (hook->m_suppressed && *hook->m_suppressed) {
+        return;
+    }
+
+    hook->m_hook(uc, type, address, size, value);
+}
+
+bool c_emulator_ctx::mem_hook_fault_callback(uc_engine *uc, const uc_mem_type type, const uint64_t address,
+    const int size, const int64_t value, void *cb) {
+    //
+    mem_hook_callback(uc, type, address, size, value, cb);
+    return false; // The observer does not repair the faulting mapping.
+}
+
 void c_emulator_ctx::add_mem_hook(const uc_hook_type hook_type, std::function<mem_callback_t> callback,
     const uint64_t start_address, const uint64_t end_address) {
     //
     m_mem_hooks[start_address] = s_mem_hook{
         .m_trace = {},
         .m_hook = std::move(callback),
+        .m_suppressed = &m_suppress_mem_hooks,
     };
 
     const auto trampoline = hook_type & UC_HOOK_MEM_INVALID ?
-        reinterpret_cast<void*>(mem_fault_callback) : reinterpret_cast<void*>(mem_callback);
+        reinterpret_cast<void*>(mem_hook_fault_callback) : reinterpret_cast<void*>(mem_hook_callback);
 
     uc_hook_add(m_uc, &m_mem_hooks.at(start_address).m_trace, hook_type, trampoline,
-        reinterpret_cast<void*>(&m_mem_hooks.at(start_address).m_hook), start_address, end_address);
+        &m_mem_hooks.at(start_address), start_address, end_address);
 }
 
 void c_emulator_ctx::remove_mem_hook(const uint64_t address) {
@@ -731,7 +748,7 @@ const s_hooked_function* c_emulator_ctx::get_hook(const uint64_t address) {
 uint64_t c_emulator_ctx::map_dummy_module(const std::vector<uint8_t> &image, const std::string &name) const {
     const auto image_base = m_memory_manager->allocate_helper_stub(static_cast<uint32_t>(image.size()));
 
-    auto err = uc_mem_map(m_uc, image_base, page_up(image.size(), 0x1000), UC_PROT_READ);
+    auto err = uc_mem_map(m_uc, image_base, page_up(image.size(), 0x1000), UC_PROT_READ | UC_PROT_WRITE);
 
     if (err != UC_ERR_OK) {
         throw std::runtime_error("emulator ctx: failed to map dummy module: " + std::to_string(err));
@@ -882,6 +899,120 @@ void c_emulator_ctx::run(const uint64_t start, const uint64_t end, std::function
 
     if (on_mem) {
         uc_hook_del(m_uc, mem_trace);
+    }
+}
+
+uint64_t c_emulator_ctx::call_guest(const uint64_t address, const std::vector<uint64_t> &args) {
+    uc_context *saved = nullptr;
+
+    if (uc_context_alloc(m_uc, &saved) != UC_ERR_OK) {
+        throw std::runtime_error("failed to allocate guest call context");
+    }
+
+    const std::unique_ptr<uc_context, decltype(&uc_context_free)> original(saved, uc_context_free);
+
+    if (uc_context_save(m_uc, saved) != UC_ERR_OK) {
+        throw std::runtime_error("failed to save guest call context");
+    }
+
+    const auto old_stop_requested = m_stop_requested;
+    const auto old_hook_resume = m_hook_resume;
+    const auto old_stop_on_import = m_stop_on_import;
+    const auto old_suppress_mem_hooks = m_suppress_mem_hooks;
+    const auto old_call_returned = m_call_returned;
+
+    constexpr uint32_t k_stack_size = 0x10000;
+    const auto is_x86 = get_arch() == e_architecture::k_x86;
+
+    uint64_t stack = 0;
+    uint64_t return_trap = 0;
+    bool hook_added = false;
+
+    const auto restore_state = [&]() {
+        m_stop_requested = old_stop_requested;
+        m_hook_resume = old_hook_resume;
+        m_stop_on_import = old_stop_on_import;
+        m_suppress_mem_hooks = old_suppress_mem_hooks;
+        m_call_returned = old_call_returned;
+    };
+
+    const auto cleanup = [&]() {
+        if (hook_added) {
+            remove_hook(return_trap);
+        }
+
+        if (return_trap) {
+            free_storage(return_trap);
+        }
+
+        if (stack) {
+            free_storage(stack);
+        }
+    };
+
+    try {
+        stack = allocate_storage(k_stack_size, "guest_call_stack");
+        return_trap = allocate_storage(0x1000, "guest_call_return");
+
+        if (!write<uint8_t>(return_trap, 0xCC)) {
+            throw std::runtime_error("failed to initialize guest call return trap");
+        }
+
+        add_hook(return_trap, "guest_call_return", [this](c_emulator_ctx*) {
+            m_call_returned = true;
+            uc_emu_stop(m_uc);
+        });
+        hook_added = true;
+
+        m_stop_requested = false;
+        m_hook_resume.reset();
+        m_stop_on_import = false;
+        m_suppress_mem_hooks = true;
+        m_call_returned = false;
+
+        const auto sp_reg = is_x86 ? UC_X86_REG_ESP : UC_X86_REG_RSP;
+        const auto sp = is_x86 ? stack + k_stack_size - 0x100 :
+            ((stack + k_stack_size) & ~0xFULL) - 0x28;
+
+        set_x86_reg_value(sp_reg, sp);
+
+        const auto return_written = is_x86 ?
+            write<uint32_t>(sp, static_cast<uint32_t>(return_trap)) :
+            write<uint64_t>(sp, return_trap);
+
+        if (!return_written) {
+            throw std::runtime_error("failed to write guest call return address");
+        }
+
+        for (size_t i = 0; i < args.size(); ++i) {
+            set_arg(static_cast<uint32_t>(i), args[i]);
+        }
+
+        set_pc(address);
+        const auto result_code = emulate(address, 0, 0);
+
+        if (!m_call_returned) {
+            throw std::runtime_error("guest call did not return: " + std::to_string(result_code));
+        }
+
+        const auto result = is_x86 ?
+            static_cast<uint32_t>(get_x86_reg_value(UC_X86_REG_EAX)) :
+            get_x86_reg_value(UC_X86_REG_RAX);
+
+        restore_state();
+
+        if (uc_context_restore(m_uc, saved) != UC_ERR_OK) {
+            cleanup();
+            throw std::runtime_error("failed to restore guest call context");
+        }
+
+        cleanup();
+        return result;
+    } catch (...) {
+        restore_state();
+        uc_context_restore(m_uc, saved);
+        cleanup();
+        throw;
     }
 }
 

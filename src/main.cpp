@@ -8,6 +8,7 @@
 #include <filesystem>
 
 #include "emulator/hooks.hpp"
+#include "emulator/c_xbundler.hpp"
 #include "helpers/utils.hpp"
 #include "helpers/json.hpp"
 #include "unpacker/c_themida_unpacker.hpp"
@@ -23,6 +24,7 @@ namespace {
         std::string m_unpacked_runtime_output_path;
 
         bool m_skip_startup = false;
+        bool m_xbundler_enabled = true;
     };
 
 }
@@ -51,6 +53,7 @@ int main(int argc, char *argv[]) {
                     "  --no-startup             Only unpack the initial boot stage\n"
                     "  --no-vm-lookup           Skip virtual machines lookup\n"
                     "  --no-loader              Skip fixer loader generation\n"
+                    "  --no-xbundler            Disable XBundler bundled-file extraction\n"
                     "  --out-rt-loader <path>   Output post-boot pre-loader stage PE (first unpacking stage result)\n";
                 return 0;
             }
@@ -97,6 +100,8 @@ int main(int argc, char *argv[]) {
                 options.m_skip_vm_lookup = true;
             } else if (!positional_only && arg == "--no-loader") {
                 options.m_skip_loader = true;
+            } else if (!positional_only && arg == "--no-xbundler") {
+                options.m_xbundler_enabled = false;
             } else if (!positional_only && arg.starts_with('-')) {
                 throw std::runtime_error("unknown option: " + arg);
             } else {
@@ -189,6 +194,7 @@ int main(int argc, char *argv[]) {
     std::shared_ptr<c_pe_image> pe_image;
     std::shared_ptr<c_emulator> emulator;
     std::shared_ptr<c_emulator_ctx> emulator_ctx;
+    std::shared_ptr<c_xbundler> xbundler;
 
     std::cout << "[pe] parsing PE file..." << std::endl;
 
@@ -239,17 +245,17 @@ int main(int argc, char *argv[]) {
                 "kernel32.dll",
                 {
                     { "GetModuleHandleA", { hooks::get_module_handle, 1 } },
-                    { "GetModuleHandleW", { hooks::get_module_handle, 1 } },
+                    { "GetModuleHandleW", { hooks::get_module_handle_w, 1 } },
                     { "LoadLibraryA", { hooks::get_module_handle, 1 } },
-                    { "LoadLibraryW", { hooks::get_module_handle, 1 } },
+                    { "LoadLibraryW", { hooks::get_module_handle_w, 1 } },
                     { "GetProcAddress", { hooks::get_proc_address, 2 } },
                     { "GetCommandLineA", { hooks::get_command_line_a, 0 } },
                     { "GetCommandLineW", { hooks::get_command_line_w, 0 } },
                     { "GetVersion", { hooks::get_version, 0 } },
                     { "VirtualAlloc", { hooks::virtual_alloc, 4 } },
                     { "GetCurrentDirectoryW", { hooks::get_current_dir, 2 } },
-                    { "MultiByteToWideChar", { hooks::dummy_function, 6 } },
-                    { "WideCharToMultiByte", { hooks::dummy_function, 8 } },
+                    { "MultiByteToWideChar", { hooks::multi_byte_to_wide_char, 6 } },
+                    { "WideCharToMultiByte", { hooks::wide_char_to_multi_byte, 8 } },
                     { "GetVolumeInformationA", { hooks::get_volume_information_a, 8 } },
                     { "GetLocalTime", { hooks::get_local_time, 1 } },
                     { "SystemTimeToFileTime", { hooks::system_time_to_file_time, 2 } },
@@ -349,6 +355,7 @@ int main(int argc, char *argv[]) {
                     { "GetForegroundWindow", { hooks::dummy_true_function, 0 } },
                     { "wsprintfA", { hooks::dummy_function, 2 } },
                     { "wsprintfW", { hooks::dummy_function, 2 } },
+                    { "CharLowerW", { hooks::char_lower_w, 1 } },
                 }
             },
             {
@@ -411,6 +418,10 @@ int main(int argc, char *argv[]) {
                 memory_manager->tag_region(fn_addr, fn_name);
             }
         }
+
+        xbundler = std::make_shared<c_xbundler>(emulator_ctx.get(), memory_manager,
+            options.m_xbundler_enabled);
+        emulator_ctx->set_xbundler(xbundler.get());
 
         // resolve imports
         for (const auto &[mod_name, functions] : pe_image->get_imports()) {
