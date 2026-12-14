@@ -1,6 +1,8 @@
 #include "c_themida_unpacker.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <chrono>
 #include <ranges>
@@ -179,22 +181,26 @@ void c_themida_unpacker::startup() {
 
     // assume all executable sections can contain OEP, except for sections that have already
     // been processed (almost always would be the VM section and boot section)
-    for (const auto &section : m_pe_image->get_sections()) {
-        const auto section_base = image_base + section.virtual_address;
+    const auto protect_processed_exec_sections = [this, image_base, image_end, boot_entry_addr](uint32_t protection) {
+        //
+        for (const auto &section : m_pe_image->get_sections()) {
+            const auto section_base = image_base + section.virtual_address;
 
-        if (!(section.characteristics & unthemidator::pe::k_scn_mem_execute)) {
-            continue;
+            if (!(section.characteristics & unthemidator::pe::k_scn_mem_execute)) {
+                continue;
+            }
+
+            if ((m_real_entry_address >= section_base && section_base + section.virtual_size > m_real_entry_address) ||
+                (boot_entry_addr >= section_base && section_base + section.virtual_size > boot_entry_addr)) {
+                //
+                continue;
+            }
+
+            uc_mem_protect(m_emulator_ctx->get_uc(), section_base, page_up(section.virtual_size, 0x1000), protection);
         }
+    };
 
-        if ((m_real_entry_address >= section_base && m_real_entry_address < section_base + section.virtual_size) ||
-            (boot_entry_addr >= section_base && boot_entry_addr < section_base + section.virtual_size)) {
-            //
-            continue;
-        }
-
-        uc_mem_protect(m_emulator_ctx->get_uc(), section_base, page_up(section.virtual_size, 0x1000),
-            UC_PROT_READ | UC_PROT_WRITE);
-    }
+    protect_processed_exec_sections(UC_PROT_READ | UC_PROT_WRITE);
 
     m_emulator_ctx->add_mem_hook(UC_HOOK_MEM_FETCH_PROT,
         [this](uc_engine*, uc_mem_type, const uint64_t address, int, int64_t) {
@@ -295,25 +301,60 @@ void c_themida_unpacker::startup() {
     if (!m_options.m_skip_imports) {
         m_emulator_ctx->set_stop_on_import(true);
 
-        for (const auto addr: m_updated_pointers | std::views::keys) {
-            if (addr <= image_base + m_pe_image->get_size_of_headers()) {
-                continue;
+        // naming an entry that points to an import stub means running that stub, and the stubs
+        // sit in the sections the startup stage above made non-executable
+        protect_processed_exec_sections(UC_PROT_READ | UC_PROT_WRITE | UC_PROT_EXEC);
+
+        // the import table is read out of the unpacked memory first: it holds the entries the
+        // shell never touches, which no tracing of pointer writes would ever name
+        size_t named_by_scan = 0;
+
+        if (!getenv("UNTHEMIDATOR_NO_IAT_SCAN")) {
+            const auto scan_start = std::chrono::high_resolution_clock::now();
+            const auto named_before = m_recovered_imports.size();
+
+            for (const auto slot: find_iat_slots()) {
+                recover_import(slot);
             }
 
-            // IAT entry can only belong to a non-executable section
-            if (m_pe_image->is_rva_in_executable_section(addr - m_memory_manager->get_image_base())) {
-                continue;
-            }
+            named_by_scan = m_recovered_imports.size() - named_before;
 
-            if (recover_import(addr)) {
-                continue;
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::high_resolution_clock::now() - scan_start).count();
+
+            std::cout << "[unthemidator][imports] IAT scan named " << named_by_scan << " entries in " <<
+                elapsed << " ms" << std::endl;
+        }
+
+        // where there is no table to read, the pointers the shell wrote while unpacking are all
+        // there is; they only name the imports the shell binds itself, so the table is preferred
+        if (named_by_scan == 0) {
+            for (const auto addr: m_updated_pointers | std::views::keys) {
+                if (addr <= image_base + m_pe_image->get_size_of_headers()) {
+                    continue;
+                }
+
+                // IAT entry can only belong to a non-executable section
+                if (m_pe_image->is_rva_in_executable_section(addr - m_memory_manager->get_image_base())) {
+                    continue;
+                }
+
+                if (recover_import(addr)) {
+                    continue;
+                }
             }
         }
+
+        protect_processed_exec_sections(UC_PROT_READ | UC_PROT_WRITE);
 
         m_emulator_ctx->set_stop_on_import(false);
     }
 
     std::ranges::sort(m_recovered_imports, {}, &s_themida_recovered_import::m_iat_rva);
+
+    // the import builder rejects a table with two entries for one slot
+    const auto duplicates = std::ranges::unique(m_recovered_imports, {}, &s_themida_recovered_import::m_iat_rva);
+    m_recovered_imports.erase(duplicates.begin(), m_recovered_imports.end());
 
     std::cout << "[unthemidator][startup] successfully recovered " << m_recovered_imports.size() << " imports" << std::endl;
 
@@ -913,19 +954,66 @@ void c_themida_unpacker::find_vm_trampolines(const uint64_t base_address, const 
 }
 
 bool c_themida_unpacker::recover_import(const uint64_t entry_address) {
-    if (!m_updated_pointers.contains(entry_address)) {
+    // set to the RVA of one IAT slot (hex) to get its whole trace printed
+    static const uint64_t traced_slot = [] {
+        const auto *value = std::getenv("UNTHEMIDATOR_TRACE_IMPORT_SLOT");
+        return value ? std::strtoull(value, nullptr, 16) : 0ULL;
+    }();
+
+    const auto traced = traced_slot != 0 && entry_address - m_memory_manager->get_image_base() == traced_slot;
+
+    // the initial value is only used to recognise ordinal imports on x64; entries the packer
+    // never wrote, which is what the content scan finds, have none
+    const auto original_value = m_updated_pointers.contains(entry_address) ?
+        m_updated_pointers.at(entry_address) : 0;
+
+    const auto final_value_opt = m_pe_image->get_ptr_size() == 4 ?
+        std::optional<uint64_t>(m_emulator_ctx->read<uint32_t>(entry_address)) :
+        m_emulator_ctx->read<uint64_t>(entry_address);
+
+    if (!final_value_opt) {
         return false;
     }
 
-    const auto original_value = m_updated_pointers.at(entry_address);
-    const uint64_t final_value = m_pe_image->get_ptr_size() == 4 ? m_emulator_ctx->read<uint32_t>(entry_address).value() :
-        m_emulator_ctx->read<uint64_t>(entry_address).value();
+    const uint64_t final_value = *final_value_opt;
+
+    const auto image_base = m_memory_manager->get_image_base();
+    const auto image_end = image_base + m_memory_manager->get_image_size();
 
     // if final address corresponds to known import, we can identify the module and the function immediately
     const auto *known_fn = m_emulator_ctx->get_imports()->find_import_by_address(final_value);
 
+    // a stub that reaches no import in this many instructions is a virtualised handler:
+    // following it further costs more time than the whole rest of the unpacking does
+    constexpr size_t k_max_stub_instructions = 0x80000;
+    size_t executed_instructions = 0;
+    bool reached_instruction_limit = false;
+
+    const auto on_instruction = [this, &executed_instructions, &reached_instruction_limit, traced](uc_engine *,
+        const uint64_t address, const uint32_t) {
+        //
+        if (traced && executed_instructions < 600) {
+            std::printf("  [%4zu] 0x%08llX ", executed_instructions, static_cast<unsigned long long>(address));
+
+            for (uint32_t i = 0; i < 8; ++i) {
+                std::printf("%02X ", m_emulator_ctx->read<uint8_t>(address + i).value_or(0));
+            }
+
+            std::printf("\n");
+        }
+
+        if (++executed_instructions > k_max_stub_instructions) {
+            reached_instruction_limit = true;
+            m_emulator_ctx->stop(address);
+        }
+    };
+
     if (!known_fn) {
-        if (!m_loader_region || final_value < m_loader_region->first || final_value >= m_loader_region->second) {
+        // the entry does not point to an import itself, so it points to a stub placed in the
+        // unpacked image: running it is what shows the API it reaches
+        if (final_value < image_base || final_value >= image_end ||
+            !m_pe_image->is_rva_in_executable_section(final_value - image_base)) {
+            //
             return false;
         }
 
@@ -947,8 +1035,51 @@ bool c_themida_unpacker::recover_import(const uint64_t entry_address) {
 
         // run the stub until it reaches a known import, without executing the API hook
         try {
-            m_emulator_ctx->run(final_value, 0);
-        } catch (...) {
+            const auto is_x86 = m_emulator_ctx->get_arch() == e_architecture::k_x86;
+            const auto sp_reg = is_x86 ? UC_X86_REG_ESP : UC_X86_REG_RSP;
+            const auto start_sp = m_emulator_ctx->get_x86_reg_value(sp_reg);
+
+            m_emulator_ctx->clear_stop(); // a stop left by the previous stub must not turn this run into a no-op
+            m_emulator_ctx->run(final_value, 0, on_instruction);
+
+            // Themida v3 stubs CALL noise APIs (Sleep(0), lstrlenA on a stack pointer) on their way to the real
+            // API; Magicmida's tracer skips them too. That call is not the import: return from it and keep
+            // running the stub. A real import ends the stub with a RET/JMP, so there the stack is at the level
+            // where the stub started, while a CALLed noise API leaves it deeper with a return address inside
+            // the image.
+            constexpr size_t k_max_noise_calls = 32;
+
+            for (size_t skipped = 0; skipped < k_max_noise_calls; ++skipped) {
+                const auto *hit = m_emulator_ctx->get_imports()->find_import_by_address(m_emulator_ctx->get_pc());
+
+                if (!hit || !((hit->m_name == "Sleep" && m_emulator_ctx->get_arg(0) == 0) ||
+                    hit->m_name == "lstrlenA")) {
+                    //
+                    break;
+                }
+
+                const auto sp = m_emulator_ctx->get_x86_reg_value(sp_reg);
+                const auto return_address = is_x86 ?
+                    std::optional<uint64_t>(m_emulator_ctx->read<uint32_t>(sp)) :
+                    m_emulator_ctx->read<uint64_t>(sp);
+
+                if (sp >= start_sp || !return_address || *return_address < image_base ||
+                    *return_address >= image_end) {
+                    //
+                    break;
+                }
+
+                if (std::getenv("UNTHEMIDATOR_TRACE_IMPORTS")) {
+                    std::cout << "[trace-import] slot rva=0x" << std::hex << (entry_address - image_base) <<
+                        " skipped " << hit->m_name << " called from 0x" << *return_address << std::dec << std::endl;
+                }
+
+                // pop the return address (+ the single stdcall argument on x86), both 8 bytes
+                m_emulator_ctx->set_x86_reg_value(sp_reg, sp + 8ULL);
+                m_emulator_ctx->set_pc(*return_address);
+                m_emulator_ctx->clear_stop();
+                m_emulator_ctx->run(*return_address, 0, on_instruction);
+            }        } catch (...) {
             return false;
         }
 
@@ -956,6 +1087,26 @@ bool c_themida_unpacker::recover_import(const uint64_t entry_address) {
     }
 
     if (!known_fn) {
+        if (std::getenv("UNTHEMIDATOR_TRACE_IMPORTS")) {
+            std::cout << "[trace-import] slot rva=0x" << std::hex << (entry_address - image_base)
+                << " stays unresolved: value 0x" << final_value << ", traced to 0x"
+                << m_emulator_ctx->get_pc() << (reached_instruction_limit ? " (instruction limit)" : "")
+                << std::dec << std::endl;
+        }
+
+        return false;
+    }
+
+    // an API of a module the shell loaded out of the file's own directory is a binding the
+    // shell made while it ran, and the unpacked file would not load with it: the scanner
+    // still counts such a slot, dropping it here keeps the tables it found contiguous
+    if (!m_emulator_ctx->get_imports()->is_importable_module(known_fn->m_module)) {
+        if (std::getenv("UNTHEMIDATOR_TRACE_IMPORTS")) {
+            std::cout << "[trace-import] slot rva=0x" << std::hex << (entry_address - image_base) << std::dec <<
+                " names " << known_fn->m_module << "!" << known_fn->m_name <<
+                ", a module the shell loaded out of the file's own directory" << std::endl;
+        }
+
         return false;
     }
 

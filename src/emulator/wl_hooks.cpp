@@ -5,6 +5,7 @@
 #include <chrono>
 #include <ctime>
 #include <mutex>
+#include <iterator>
 
 namespace {
     struct s_system_time {
@@ -254,19 +255,51 @@ void hooks::get_volume_information_a(c_emulator_ctx *ctx) {
 }
 
 void hooks::get_current_dir(const c_emulator_ctx *ctx) {
-    const auto path = std::u16string(u"\\C:\\bebra.exe");
+    constexpr char16_t path[] = u"C:\\";
+    constexpr uint32_t length = static_cast<uint32_t>(std::size(path) - 1);
 
-    const auto buff_ptr = ctx->get_arg(1);
-    uc_mem_write(ctx->get_uc(), buff_ptr, path.data(), path.length() * sizeof(char16_t));
+    const auto buffer_size = static_cast<uint32_t>(ctx->get_arg(0));
+    const auto buffer = ctx->get_arg(1);
 
-    ctx->set_result(path.length() * sizeof(char16_t) + 2);
+    if (buffer_size <= length) {
+        ctx->set_result(length + 1);
+        return;
+    }
+
+    if (!buffer || uc_mem_write(ctx->get_uc(), buffer, path, sizeof(path)) != UC_ERR_OK) {
+        ctx->set_result(0);
+        return;
+    }
+
+    ctx->set_result(length);
 }
 
 void hooks::get_module_filename(const c_emulator_ctx *ctx) {
-    const auto path = std::u16string(u"\\C:\\");
+    constexpr char16_t path[] = u"C:\\bebra.exe";
+    constexpr uint32_t length = static_cast<uint32_t>(std::size(path) - 1);
 
-    const auto buff_ptr = ctx->get_arg(1);
-    uc_mem_write(ctx->get_uc(), buff_ptr, path.data(), path.length() * sizeof(char16_t));
+    const auto buffer_size = static_cast<uint32_t>(ctx->get_arg(2));
+    const auto buffer = ctx->get_arg(1);
 
-    ctx->set_result(path.length() * sizeof(char16_t) + 2);
+    if (!buffer_size) {
+        ctx->set_result(0);
+        return;
+    }
+
+    if (buffer_size <= length) {
+        if (buffer && uc_mem_write(ctx->get_uc(), buffer, path, buffer_size * sizeof(char16_t)) != UC_ERR_OK) {
+            ctx->set_result(0);
+            return;
+        }
+
+        ctx->set_result(buffer_size);
+        return;
+    }
+
+    if (!buffer || uc_mem_write(ctx->get_uc(), buffer, path, sizeof(path)) != UC_ERR_OK) {
+        ctx->set_result(0);
+        return;
+    }
+
+    ctx->set_result(length);
 }

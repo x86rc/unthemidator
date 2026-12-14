@@ -1,6 +1,7 @@
 #include "pe_utils.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <ranges>
 #include <stdexcept>
 #include <unordered_set>
@@ -25,6 +26,26 @@ namespace {
 
     uint32_t align_up(const uint64_t value, const uint32_t alignment) {
         return checked_u32((value + alignment - 1) / alignment * alignment);
+    }
+
+    // A real module orders its export name pointers the way the NT loader compares them, that is
+    // regardless of case. Sorters written against that order (Themida looks an API up with a
+    // binary search) read the wrong export out of a table that is merely ASCII ordered, because
+    // there every name starting with an upper case letter runs before a lower case one
+    bool export_name_less(const std::pair<std::string, uint16_t> &lhs,
+        const std::pair<std::string, uint16_t> &rhs) {
+        const auto upper = [](const char c) {
+            return static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        };
+
+        if (std::ranges::lexicographical_compare(lhs.first | std::views::transform(upper),
+            rhs.first | std::views::transform(upper))) {
+            //
+            return true;
+        }
+
+        return !std::ranges::lexicographical_compare(rhs.first | std::views::transform(upper),
+            lhs.first | std::views::transform(upper)) && lhs.second < rhs.second;
     }
 
     template<typename T>
@@ -89,7 +110,11 @@ std::vector<uint8_t> pe_utils::create_dummy_dll(const e_architecture architectur
 
     const auto function_count = exports.empty() ? 0 : max_ordinal - ordinal_base + 1;
     const auto named_count = static_cast<uint32_t>(used_names.size());
-    const auto text_size = std::max<uint32_t>(1, checked_u32(exports.size()));
+    // Keep enough room between export stubs so a 5-byte inline hook written by
+    // the protected program does not overwrite neighbouring exports.
+    constexpr uint32_t k_export_stub_size = 16;
+    const auto text_size = exports.empty() ? 1 :
+        checked_u32(static_cast<uint64_t>(exports.size()) * k_export_stub_size);
     const auto edata_rva = align_up(static_cast<uint64_t>(k_text_rva) + text_size, k_section_alignment);
 
     // layout the export directory and tables before allocating the image
@@ -114,7 +139,7 @@ std::vector<uint8_t> pe_utils::create_dummy_dll(const e_architecture architectur
         named_exports.emplace_back(name, ordinal);
     }
 
-    std::ranges::sort(named_exports);
+    std::ranges::sort(named_exports, export_name_less);
 
     std::vector<uint32_t> name_offsets;
     name_offsets.reserve(named_count);
@@ -230,7 +255,7 @@ std::vector<uint8_t> pe_utils::create_dummy_dll(const e_architecture architectur
     write_at(image, sections_offset + sizeof(s_section_header), edata_section);
 
     for (std::size_t i = 0; i < exports.size(); ++i) {
-        const auto offset = static_cast<uint32_t>(k_text_rva + i);
+        const auto offset = static_cast<uint32_t>(k_text_rva + i * k_export_stub_size);
 
         image[offset] = 0xCC;
 

@@ -40,6 +40,40 @@ uint64_t c_memory_manager::allocate_helper_stub(const uint32_t size) {
     return address;
 }
 
+bool c_memory_manager::allocate_fixed(const uint64_t address, const uint64_t size) {
+    if (!size || address % 0x1000 || size % 0x1000 || address > UINT64_MAX - size ||
+        (!m_pe_image->is_x64() && address + size > 0x100000000ULL)) {
+        //
+        return false;
+    }
+
+    const auto end = address + size;
+
+    if (overlaps_shared_data(address, size) || (address < m_image_base + m_image_size && end > m_image_base)) {
+        return false;
+    }
+
+    // the region before the new one is the only one that can reach into it
+    auto next = m_allocated_regions.lower_bound(address);
+
+    if (next != m_allocated_regions.end() && next->first < end) {
+        return false;
+    }
+
+    if (next != m_allocated_regions.begin()) {
+        const auto previous = std::prev(next);
+
+        if (previous->first + previous->second.size() > address) {
+            return false;
+        }
+    }
+
+    m_allocated_regions.emplace(address, std::vector<uint8_t>(size, 0));
+    m_cursor = std::max(m_cursor, end);
+
+    return true;
+}
+
 uint64_t c_memory_manager::get_region_size(const uint64_t address) const {
     const auto it = m_allocated_regions.find(address);
     return it == m_allocated_regions.end() ? 0 : it->second.size();

@@ -10,10 +10,12 @@
 #include <algorithm>
 
 #include "../unpacker/c_themida_unpacker.hpp"
+#include "c_xbundler.hpp"
+#include "win32_strings.hpp"
 
 namespace {
     template<typename T>
-    bool read_conversion_input(c_emulator_ctx *ctx, uint64_t address, const int count, std::vector<T> &input) {
+    bool read_conversion_input(const c_emulator_ctx *ctx, uint64_t address, const int count, std::vector<T> &input) {
         if (count != -1) {
             input.resize(static_cast<size_t>(count));
             return uc_mem_read(ctx->get_uc(), address, input.data(), input.size() * sizeof(T)) == UC_ERR_OK;
@@ -191,6 +193,34 @@ namespace {
     }
 }
 
+namespace {
+    void get_module_handle_impl(const c_emulator_ctx *ctx, const std::string &module_name) {
+        if (module_name.find("dateinj01") != std::string::npos || module_name.find("cmdvrt32") != std::string::npos ||
+            module_name.find("SbieDll") != std::string::npos || module_name.find("frida-agent") != std::string::npos) {
+            //
+
+            ctx->set_result(0);
+            return;
+        }
+
+        auto module_handle = ctx->get_imports()->load_module(module_name);
+
+        if (!module_handle && ctx->get_xbundler()) {
+            module_handle = ctx->get_xbundler()->try_load_module(module_name);
+        }
+
+        ctx->set_result(module_handle);
+
+        if (module_handle) {
+            std::cout << "[unthemidator][runtime] loaded module: " << module_name << " (forwarded to unthemidator.dummy) - 0x" <<
+                    std::hex << module_handle << std::dec << std::endl;
+        } else {
+            std::cerr << "[unthemidator][runtime] failed to load module " << module_name <<
+                ". Place the module in modules/ directory so the imports can be recovered" << std::endl;
+        }
+    }
+}
+
 void hooks::get_module_handle(const c_emulator_ctx *ctx) {
     const auto name_ptr = ctx->get_arg(0);
 
@@ -201,26 +231,172 @@ void hooks::get_module_handle(const c_emulator_ctx *ctx) {
     char buffer[64]{};
     uc_mem_read(ctx->get_uc(), name_ptr, buffer, sizeof(buffer));
 
-    const auto module_name = std::string(buffer);
+    get_module_handle_impl(ctx, std::string(buffer));
+}
 
-    if (module_name.find("dateinj01") != std::string::npos || module_name.find("cmdvrt32") != std::string::npos ||
-        module_name.find("SbieDll") != std::string::npos || module_name.find("frida-agent") != std::string::npos) {
-        //
+void hooks::get_module_handle_w(const c_emulator_ctx *ctx) {
+    const auto name_ptr = ctx->get_arg(0);
 
+    if (!name_ptr) {
+        throw std::runtime_error("hooks: get local module handle is not implemented");
+    }
+
+    std::vector<char16_t> buffer;
+
+    if (!read_conversion_input(ctx, name_ptr, -1, buffer)) {
         ctx->set_result(0);
         return;
     }
 
-    const auto module_handle = ctx->get_imports()->load_module(module_name);
-    ctx->set_result(module_handle);
+    auto module_name = win32_strings::wide_to_multi_byte(
+        std::u16string_view(buffer.data(), buffer.size()), 0);
 
-    if (module_handle) {
-        std::cout << "[unthemidator][runtime] loaded module: " << module_name << " (forwarded to unthemidator.dummy) - 0x" <<
-                std::hex << module_handle << std::dec << std::endl;
-    } else {
-        std::cerr << "[unthemidator][runtime] failed to load module " << module_name <<
-            ". Place the module in modules/ directory so the imports can be recovered" << std::endl;
+    if (!module_name.empty() && module_name.back() == '\0') {
+        module_name.pop_back();
     }
+
+    get_module_handle_impl(ctx, module_name);
+}
+
+void hooks::multi_byte_to_wide_char(c_emulator_ctx *ctx) {
+    const auto code_page = static_cast<uint32_t>(ctx->get_arg(0));
+    const auto input_address = ctx->get_arg(2);
+    const auto input_count = static_cast<int32_t>(ctx->get_arg(3));
+    const auto output_address = ctx->get_arg(4);
+    const auto output_count = static_cast<int32_t>(ctx->get_arg(5));
+
+    if (!input_address || !input_count || output_count < 0) {
+        ctx->set_result(0);
+        return;
+    }
+
+    std::vector<char> input;
+    const auto readable = input_count < 0 ? read_conversion_input(ctx, input_address, -1, input) :
+        read_conversion_input(ctx, input_address, input_count, input);
+
+    if (!readable) {
+        write_last_error(ctx, 998);
+        ctx->set_result(0);
+        return;
+    }
+
+    const auto converted = win32_strings::multi_byte_to_wide(
+        std::string_view(input.data(), input.size()), code_page);
+
+    if (input.size() > 1 && converted.empty()) {
+        write_last_error(ctx, 1113); // ERROR_NO_UNICODE_TRANSLATION
+        ctx->set_result(0);
+        return;
+    }
+
+    if (!output_count) {
+        ctx->set_result(converted.size());
+        return;
+    }
+
+    if (converted.size() > static_cast<size_t>(output_count) || !output_address) {
+        write_last_error(ctx, 122); // ERROR_INSUFFICIENT_BUFFER
+        ctx->set_result(0);
+        return;
+    }
+
+    if (!converted.empty() && uc_mem_write(ctx->get_uc(), output_address, converted.data(),
+        converted.size() * sizeof(char16_t)) != UC_ERR_OK) {
+        //
+        write_last_error(ctx, 998);
+        ctx->set_result(0);
+        return;
+    }
+
+    ctx->set_result(converted.size());
+}
+
+void hooks::wide_char_to_multi_byte(c_emulator_ctx *ctx) {
+    const auto code_page = static_cast<uint32_t>(ctx->get_arg(0));
+    const auto input_address = ctx->get_arg(2);
+    const auto input_count = static_cast<int32_t>(ctx->get_arg(3));
+    const auto output_address = ctx->get_arg(4);
+    const auto output_count = static_cast<int32_t>(ctx->get_arg(5));
+    const auto used_default_char = ctx->get_arg(7);
+
+    if (!input_address || !input_count || output_count < 0) {
+        ctx->set_result(0);
+        return;
+    }
+
+    std::vector<char16_t> input;
+    const auto readable = input_count < 0 ? read_conversion_input(ctx, input_address, -1, input) :
+        read_conversion_input(ctx, input_address, input_count, input);
+
+    if (!readable) {
+        write_last_error(ctx, 998);
+        ctx->set_result(0);
+        return;
+    }
+
+    const auto converted = win32_strings::wide_to_multi_byte(
+        std::u16string_view(input.data(), input.size()), code_page);
+
+    if (input.size() > 1 && converted.empty()) {
+        write_last_error(ctx, 1113); // ERROR_NO_UNICODE_TRANSLATION
+        ctx->set_result(0);
+        return;
+    }
+
+    if (used_default_char && !ctx->write<uint32_t>(used_default_char, 0)) {
+        write_last_error(ctx, 998);
+        ctx->set_result(0);
+        return;
+    }
+
+    if (!output_count) {
+        ctx->set_result(converted.size());
+        return;
+    }
+
+    if (converted.size() > static_cast<size_t>(output_count) || !output_address) {
+        write_last_error(ctx, 122); // ERROR_INSUFFICIENT_BUFFER
+        ctx->set_result(0);
+        return;
+    }
+
+    if (!converted.empty() && uc_mem_write(ctx->get_uc(), output_address, converted.data(),
+        converted.size()) != UC_ERR_OK) {
+        //
+        write_last_error(ctx, 998);
+        ctx->set_result(0);
+        return;
+    }
+
+    ctx->set_result(converted.size());
+}
+
+void hooks::char_lower_w(c_emulator_ctx *ctx) {
+    const auto value = ctx->get_arg(0);
+
+    if (value <= UINT16_MAX) {
+        ctx->set_result(value);
+        return;
+    }
+
+    std::vector<char16_t> input;
+    if (!read_conversion_input(ctx, value, -1, input)) {
+        ctx->set_result(0);
+        return;
+    }
+
+    const std::u16string converted(input.data(), input.size());
+    std::u16string lowered = converted;
+    win32_strings::lower_string(lowered);
+
+    if (!lowered.empty() && uc_mem_write(ctx->get_uc(), value, lowered.data(),
+        lowered.size() * sizeof(char16_t)) != UC_ERR_OK) {
+        //
+        ctx->set_result(0);
+        return;
+    }
+
+    ctx->set_result(value);
 }
 
 void hooks::get_proc_address(const c_emulator_ctx *ctx) {

@@ -64,9 +64,14 @@ add_executable(unthemidator
         src/unpacker/s_themida_instruction.hpp
         src/unpacker/themida_structs.hpp
         src/unpacker/c_themida_unpacker_emu.cpp
+        src/unpacker/c_themida_unpacker_iat.cpp
         src/emulator/wl_hooks.cpp
         src/emulator/hooks.cpp
         src/emulator/hooks.hpp
+        src/emulator/c_xbundler.cpp
+        src/emulator/c_xbundler.hpp
+        src/emulator/win32_strings.hpp
+        src/emulator/xbundler_utils.hpp
         src/pe/pe_utils.cpp
         src/pe/pe_utils.hpp
         src/disassembler/c_intel_function.cpp

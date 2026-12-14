@@ -55,6 +55,10 @@ const std::unordered_map<std::string, std::unordered_map<std::string, uint64_t>>
     return m_imports;
 }
 
+const std::vector<c_pe_image::s_import_slot>& c_pe_image::get_import_slots() const {
+    return m_import_slots;
+}
+
 void c_pe_image::parse() {
     const auto dos_header = reinterpret_cast<s_dos_header *>(m_file_binary.data());
 
@@ -367,6 +371,7 @@ void c_pe_image::parse_imports() {
             }
 
             m_imports[module_name][function_name] = m_image_base + slot_rva;
+            m_import_slots.push_back({module_name, function_name, m_image_base + slot_rva});
         }
 
         if (!terminated) {
