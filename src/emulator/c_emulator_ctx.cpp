@@ -1,4 +1,5 @@
 #include <array>
+#include <exception>
 #include <fstream>
 #include <sstream>
 #include <utility>
@@ -12,35 +13,45 @@
 #undef min
 #undef max
 
-static void code_callback(uc_engine *uc, const uint64_t address, const uint32_t size, void* cb) {
-    (*static_cast<std::function<code_callback_t>*>(cb))(uc, address, size);
+static std::exception_ptr g_callback_error;
+
+template <typename F>
+static bool guarded(x86rc_engine *uc, F&& body) {
+    try {
+        return body();
+    } catch (...) {
+        g_callback_error = std::current_exception();
+        x86rc_emu_stop(uc);
+        return false;
+    }
 }
 
-static void mem_callback(uc_engine *uc, const uc_mem_type type, const uint64_t address,
-    const int size, const int64_t value, void* cb) {
+static void code_callback(x86rc_engine *uc, const uint64_t address, const uint32_t size, void* cb) {
+    guarded(uc, [&] {
+        (*static_cast<std::function<code_callback_t>*>(cb))(uc, address, size);
+        return true;
+    });
+}
+
+static bool mem_callback(x86rc_engine *uc, const int32_t type, const uint64_t address,
+    const size_t size, const int64_t value, void* cb) {
     //
-    (*static_cast<std::function<mem_callback_t>*>(cb))(uc, type, address, size, value);
+    return guarded(uc, [&] {
+        (*static_cast<std::function<mem_callback_t>*>(cb))(uc, type, address, static_cast<int>(size), value);
+        return false; // The observer does not repair the faulting mapping.
+    });
 }
 
-static bool mem_fault_callback(uc_engine *uc, const uc_mem_type type, const uint64_t address,
-    const int size, const int64_t value, void* cb) {
-    //
-    mem_callback(uc, type, address, size, value, cb);
-    return false; // The observer does not repair the faulting mapping.
+static bool shared_data_callback(x86rc_engine *uc, int32_t, uint64_t, size_t, int64_t, void* memory) {
+    const auto& data = static_cast<const c_memory*>(memory)->get_shared_data();
+    x86rc_mem_write(uc, c_memory::k_shared_data_base, &data, sizeof(data));
+    return false;
 }
 
-static bool mem_prot_callback(uc_engine*, const uc_mem_type, const uint64_t address, const int size, const int64_t, void*) {
-    return !c_memory::overlaps_shared_data(address, static_cast<uint64_t>(size));
-}
-
-static void shared_data_callback(uc_engine*, uc_mem_type, uint64_t, int, int64_t, const c_memory* memory) {
-    (void)memory->get_shared_data();
-}
-
-static int cpuid_callback(uc_engine *uc, void*) {
-    uint32_t eax_in, ecx_in;
-    uc_reg_read(uc, UC_X86_REG_EAX, &eax_in);
-    uc_reg_read(uc, UC_X86_REG_ECX, &ecx_in);
+static bool cpuid_callback(x86rc_engine *uc, void*) {
+    uint64_t eax_in = 0, ecx_in = 0;
+    x86rc_reg_read(uc, X86RC_REG_EAX, &eax_in);
+    x86rc_reg_read(uc, X86RC_REG_ECX, &ecx_in);
 
     uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
 
@@ -105,15 +116,15 @@ static int cpuid_callback(uc_engine *uc, void*) {
             break;
     }
 
-    uc_reg_write(uc, UC_X86_REG_EAX, &eax);
-    uc_reg_write(uc, UC_X86_REG_EBX, &ebx);
-    uc_reg_write(uc, UC_X86_REG_ECX, &ecx);
-    uc_reg_write(uc, UC_X86_REG_EDX, &edx);
+    x86rc_reg_write(uc, X86RC_REG_EAX, eax);
+    x86rc_reg_write(uc, X86RC_REG_EBX, ebx);
+    x86rc_reg_write(uc, X86RC_REG_ECX, ecx);
+    x86rc_reg_write(uc, X86RC_REG_EDX, edx);
 
-    return 1;
+    return true;
 }
 
-static bool dispatch_hook(uc_engine *uc, const uint64_t address, c_emulator_ctx* ctx) {
+static bool dispatch_hook(x86rc_engine *uc, const uint64_t address, c_emulator_ctx* ctx) {
     if (ctx->stops_on_import() && ctx->get_imports()->find_import_by_address(address)) {
         ctx->stop(address);
         return false;
@@ -122,7 +133,7 @@ static bool dispatch_hook(uc_engine *uc, const uint64_t address, c_emulator_ctx*
     const auto hook = ctx->get_hook(address);
 
     const auto is_x86 = ctx->get_arch() == e_architecture::k_x86;
-    const auto sp_reg = is_x86 ? UC_X86_REG_ESP : UC_X86_REG_RSP;
+    const auto sp_reg = is_x86 ? X86RC_REG_ESP : X86RC_REG_RSP;
 
     auto sp = ctx->get_x86_reg_value(sp_reg);
     const auto ret_addr = is_x86 ? ctx->read<uint32_t>(sp).value() : ctx->read<uint64_t>(sp).value();
@@ -146,7 +157,7 @@ static bool dispatch_hook(uc_engine *uc, const uint64_t address, c_emulator_ctx*
     hook->m_function(ctx);
 
     if (ctx->is_stopped()) {
-        uc_emu_stop(uc);
+        x86rc_emu_stop(uc);
         return false;
     }
 
@@ -159,90 +170,102 @@ static bool dispatch_hook(uc_engine *uc, const uint64_t address, c_emulator_ctx*
     return true;
 }
 
-static void int_callback(uc_engine *uc, const int exception, c_emulator_ctx* ctx) {
-    if (exception != 3) {
-        throw std::runtime_error("emulator ctx: unexpected interruption/exception");
+static bool int_callback(x86rc_engine *uc, const uint32_t exception, void* user) {
+    return guarded(uc, [&] {
+        const auto ctx = static_cast<c_emulator_ctx*>(user);
+
+        if (exception != 3) {
+            throw std::runtime_error("emulator ctx: unexpected interruption/exception");
+        }
+
+        // unicorn automatically steps forward after int3 exception occurs so to get actual address of breakpoint
+        // we should calculate previous RIP which is current_rip - 0x1 (sizeof(int3))
+        // (https://github.com/unicorn-engine/unicorn/issues/1027)
+        const auto int3_addr = ctx->get_pc() - 0x1;
+        dispatch_hook(uc, int3_addr, ctx);
+        return true;
+    });
+}
+
+static bool syscall_callback(x86rc_engine *uc, void*) {
+    return guarded(uc, []() -> bool {
+        throw std::runtime_error("syscall callback!"); // fixme
+    });
+}
+
+bool c_emulator_ctx::invalid_callback(x86rc_engine *uc, const int32_t type, const uint64_t address, const size_t size,
+    int64_t, void* user) {
+    if (type == X86RC_ACCESS_READ_PROTECTED || type == X86RC_ACCESS_WRITE_PROTECTED) {
+        return !c_memory::overlaps_shared_data(address, size);
     }
 
-    // unicorn automatically steps forward after int3 exception occurs so to get actual address of breakpoint
-    // we should calculate previous RIP which is current_rip - 0x1 (sizeof(int3))
-    // (https://github.com/unicorn-engine/unicorn/issues/1027)
-    const auto int3_addr = ctx->get_pc() - 0x1;
-    dispatch_hook(uc, int3_addr, ctx);
-}
-
-static void syscall_callback(uc_engine *uc, void*) {
-    throw std::runtime_error("syscall callback!"); // fixme
-}
-
-bool c_emulator_ctx::fetch_prot_callback(uc_engine *uc, uc_mem_type, const uint64_t address, int, int64_t, c_emulator_ctx* ctx) {
-    if (ctx->m_stop_on_import && ctx->m_imports->find_import_by_address(address)) {
-        ctx->stop(address);
+    if (type != X86RC_ACCESS_FETCH_PROTECTED) {
         return false;
     }
 
-    if (!ctx->get_hook(address)) {
+    return guarded(uc, [&] {
+        const auto ctx = static_cast<c_emulator_ctx*>(user);
+
+        if (ctx->m_stop_on_import && ctx->m_imports->find_import_by_address(address)) {
+            ctx->stop(address);
+            return false;
+        }
+
+        if (!ctx->get_hook(address)) {
+            return false;
+        }
+
+        if (dispatch_hook(uc, address, ctx)) {
+            ctx->m_hook_resume = ctx->get_pc();
+        }
+
+        x86rc_emu_stop(uc);
         return false;
-    }
-
-    if (dispatch_hook(uc, address, ctx)) {
-        ctx->m_hook_resume = ctx->get_pc();
-    }
-
-    uc_emu_stop(uc);
-    return false;
+    });
 }
 
-c_emulator_ctx::c_emulator_ctx(c_emulator* emulator, uc_engine *uc, const std::shared_ptr<c_memory_manager>& memory_manager) :
+c_emulator_ctx::c_emulator_ctx(c_emulator* emulator, x86rc_engine *uc, const std::shared_ptr<c_memory_manager>& memory_manager) :
     m_uc(uc), m_emulator(emulator), m_memory_manager(memory_manager) {
     //
 
     // setup interruption hook
     {
-        uc_hook_add(m_uc, &m_int_trace, UC_HOOK_INTR, reinterpret_cast<void*>(int_callback),
-            reinterpret_cast<void*>(this), 1, 0);
+        m_int_trace = x86rc_hook_interrupt(m_uc, int_callback, this);
     }
 
     // setup cpuid hook
-    uc_hook_add(m_uc, &m_cpuid_trace, UC_HOOK_INSN, reinterpret_cast<void*>(cpuid_callback),
-        nullptr, 1, 0, UC_X86_INS_CPUID);
+    x86rc_hook_instruction(m_uc, X86RC_INSTRUCTION_CPUID, cpuid_callback, nullptr, &m_cpuid_trace);
 
     // setup syscall hook
-    uc_hook_add(m_uc, &m_syscall_trace, UC_HOOK_INSN, reinterpret_cast<void*>(syscall_callback),
-        nullptr, 1, 0, UC_X86_INS_SYSCALL);
+    x86rc_hook_instruction(m_uc, X86RC_INSTRUCTION_SYSCALL, syscall_callback, nullptr, &m_syscall_trace);
 
-    uc_hook_add(m_uc, &m_fetch_trace, UC_HOOK_MEM_FETCH_PROT, reinterpret_cast<void*>(fetch_prot_callback),
-        this, 1, 0);
-
-    uc_hook_add(m_uc, &m_prot_trace, UC_HOOK_MEM_READ_PROT | UC_HOOK_MEM_WRITE_PROT,
-        reinterpret_cast<void*>(mem_prot_callback), nullptr, 1, 0);
+    x86rc_hook_mem(m_uc, X86RC_MEM_INVALID, 1, 0, invalid_callback, this, &m_invalid_trace);
 
     m_imports = std::make_shared<c_imports>(this);
 
-    if (uc_hook_add(m_uc, &m_shared_data_trace, UC_HOOK_MEM_READ,
-        reinterpret_cast<void*>(shared_data_callback), m_memory_manager.get(),
-        c_memory::k_shared_data_base, c_memory::k_shared_data_base + c_memory::k_shared_data_size - 1) != UC_ERR_OK) {
+    if (x86rc_hook_mem(m_uc, X86RC_MEM_READ, c_memory::k_shared_data_base,
+        c_memory::k_shared_data_base + c_memory::k_shared_data_size - 1, shared_data_callback,
+        m_memory_manager.get(), &m_shared_data_trace) != X86RC_OK) {
         //
         throw std::runtime_error("emulator ctx: failed to hook KUSER_SHARED_DATA reads");
     }
 }
 
 c_emulator_ctx::~c_emulator_ctx() {
-    uc_hook_del(m_uc, m_shared_data_trace);
-    uc_hook_del(m_uc, m_int_trace);
-    uc_hook_del(m_uc, m_fetch_trace);
-    uc_hook_del(m_uc, m_prot_trace);
-    uc_hook_del(m_uc, m_cpuid_trace);
-    uc_hook_del(m_uc, m_syscall_trace);
+    x86rc_hook_remove(m_uc, m_shared_data_trace);
+    x86rc_hook_remove(m_uc, m_int_trace);
+    x86rc_hook_remove(m_uc, m_invalid_trace);
+    x86rc_hook_remove(m_uc, m_cpuid_trace);
+    x86rc_hook_remove(m_uc, m_syscall_trace);
 
-    uc_close(m_uc);
+    x86rc_close(m_uc);
 }
 
 e_architecture c_emulator_ctx::get_arch() const {
     return m_emulator->get_arch();
 }
 
-uc_engine* c_emulator_ctx::get_uc() const {
+x86rc_engine* c_emulator_ctx::get_uc() const {
     return m_uc;
 }
 
@@ -342,34 +365,43 @@ void c_emulator_ctx::set_themida_unpacker(c_themida_unpacker *unpacker) {
     m_themida_unpacker = unpacker;
 }
 
-uint64_t c_emulator_ctx::get_x86_reg_value(const uc_x86_reg reg) const {
+uint64_t c_emulator_ctx::get_x86_reg_value(const uint32_t reg) const {
     uint64_t reg_value = 0;
-    uc_reg_read(m_uc, reg, &reg_value);
+
+    if (reg >= X86RC_REG_XMM0) {
+        std::array<uint8_t, 16> wide{};
+        x86rc_reg_read_long(m_uc, reg, wide.data(), wide.size());
+        memcpy(&reg_value, wide.data(), sizeof(reg_value));
+
+        return reg_value;
+    }
+
+    x86rc_reg_read(m_uc, reg, &reg_value);
 
     return reg_value;
 }
 
-void c_emulator_ctx::set_x86_reg_value(const uc_x86_reg reg, const uint64_t value) const {
-    uc_reg_write(m_uc, reg, &value);
+void c_emulator_ctx::set_x86_reg_value(const uint32_t reg, const uint64_t value) const {
+    x86rc_reg_write(m_uc, reg, value);
 }
 
 uint64_t c_emulator_ctx::get_arg(const uint32_t index) const {
     if (get_arch() == e_architecture::k_x86) {
-        return read<uint32_t>(get_x86_reg_value(UC_X86_REG_ESP) + 4ULL * (index + 1ULL)).value();
+        return read<uint32_t>(get_x86_reg_value(X86RC_REG_ESP) + 4ULL * (index + 1ULL)).value();
     }
 
-    if (constexpr std::array regs = { UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_R8, UC_X86_REG_R9 };
+    if (constexpr std::array regs = { X86RC_REG_RCX, X86RC_REG_RDX, X86RC_REG_R8, X86RC_REG_R9 };
         index < regs.size()) {
         //
         return get_x86_reg_value(regs[index]);
     }
 
-    return read<uint64_t>(get_x86_reg_value(UC_X86_REG_RSP) + 8ULL * (index + 1ULL)).value();
+    return read<uint64_t>(get_x86_reg_value(X86RC_REG_RSP) + 8ULL * (index + 1ULL)).value();
 }
 
 void c_emulator_ctx::set_arg(const uint32_t index, const uint64_t value) {
     if (get_arch() == e_architecture::k_x86) {
-        if (!write<uint32_t>(get_x86_reg_value(UC_X86_REG_ESP) + 4ULL * (index + 1ULL),
+        if (!write<uint32_t>(get_x86_reg_value(X86RC_REG_ESP) + 4ULL * (index + 1ULL),
             static_cast<uint32_t>(value))) {
             //
             throw std::runtime_error("emulator ctx: failed to write argument");
@@ -378,20 +410,20 @@ void c_emulator_ctx::set_arg(const uint32_t index, const uint64_t value) {
         return;
     }
 
-    if (constexpr std::array regs = { UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_R8, UC_X86_REG_R9 };
+    if (constexpr std::array regs = { X86RC_REG_RCX, X86RC_REG_RDX, X86RC_REG_R8, X86RC_REG_R9 };
         index < regs.size()) {
         //
         set_x86_reg_value(regs[index], value);
         return;
     }
 
-    if (!write<uint64_t>(get_x86_reg_value(UC_X86_REG_RSP) + 8ULL * (index + 1ULL), value)) {
+    if (!write<uint64_t>(get_x86_reg_value(X86RC_REG_RSP) + 8ULL * (index + 1ULL), value)) {
         throw std::runtime_error("emulator ctx: failed to write argument");
     }
 }
 
 void c_emulator_ctx::set_result(const uint64_t value) const {
-    set_x86_reg_value(get_arch() == e_architecture::k_x86 ? UC_X86_REG_EAX : UC_X86_REG_RAX, value);
+    set_x86_reg_value(get_arch() == e_architecture::k_x86 ? X86RC_REG_EAX : X86RC_REG_RAX, value);
 }
 
 void c_emulator_ctx::add_hook(const uint64_t address, const std::string& name,
@@ -409,7 +441,7 @@ void c_emulator_ctx::remove_hook(const uint64_t address) {
     m_hooks.erase(address);
 }
 
-void c_emulator_ctx::add_mem_hook(const uc_hook_type hook_type, std::function<mem_callback_t> callback,
+void c_emulator_ctx::add_mem_hook(const uint32_t kind, std::function<mem_callback_t> callback,
     const uint64_t start_address, const uint64_t end_address) {
     //
     m_mem_hooks[start_address] = s_mem_hook{
@@ -417,11 +449,8 @@ void c_emulator_ctx::add_mem_hook(const uc_hook_type hook_type, std::function<me
         .m_hook = std::move(callback),
     };
 
-    const auto trampoline = hook_type & UC_HOOK_MEM_INVALID ?
-        reinterpret_cast<void*>(mem_fault_callback) : reinterpret_cast<void*>(mem_callback);
-
-    uc_hook_add(m_uc, &m_mem_hooks.at(start_address).m_trace, hook_type, trampoline,
-        reinterpret_cast<void*>(&m_mem_hooks.at(start_address).m_hook), start_address, end_address);
+    x86rc_hook_mem(m_uc, kind, start_address, end_address, mem_callback,
+        &m_mem_hooks.at(start_address).m_hook, &m_mem_hooks.at(start_address).m_trace);
 }
 
 void c_emulator_ctx::remove_mem_hook(const uint64_t address) {
@@ -429,7 +458,7 @@ void c_emulator_ctx::remove_mem_hook(const uint64_t address) {
         return;
     }
 
-    uc_hook_del(m_uc, m_mem_hooks.at(address).m_trace);
+    x86rc_hook_remove(m_uc, m_mem_hooks.at(address).m_trace);
     m_mem_hooks.erase(address);
 }
 
@@ -464,17 +493,8 @@ void c_emulator_ctx::raise_exception(const uint32_t exception_code) {
 
     const auto context_size = is_x86 ? 0x2CC : k_context_size;
 
-    uc_context *saved = nullptr;
-
-    if (uc_context_alloc(m_uc, &saved) != UC_ERR_OK) {
-        throw std::runtime_error("failed to allocate exception context");
-    }
-
-    const std::unique_ptr<uc_context, decltype(&uc_context_free)> original(saved, uc_context_free);
-
-    if (uc_context_save(m_uc, saved) != UC_ERR_OK) {
-        throw std::runtime_error("failed to save exception context");
-    }
+    x86rc_context *saved = x86rc_context_save(m_uc);
+    const std::unique_ptr<x86rc_context, decltype(&x86rc_context_free)> original(saved, x86rc_context_free);
 
     const auto record_address = m_exception_stack + k_record_offset;
     const auto pointers_address = m_exception_stack + k_pointers_offset;
@@ -503,12 +523,12 @@ void c_emulator_ctx::raise_exception(const uint32_t exception_code) {
     }
 
     constexpr std::array x86_regs = {
-        UC_X86_REG_GS, UC_X86_REG_FS, UC_X86_REG_ES, UC_X86_REG_DS,
-        UC_X86_REG_EDI, UC_X86_REG_ESI, UC_X86_REG_EBX, UC_X86_REG_EDX, UC_X86_REG_ECX, UC_X86_REG_EAX,
-        UC_X86_REG_EBP, UC_X86_REG_EIP, UC_X86_REG_CS, UC_X86_REG_EFLAGS, UC_X86_REG_ESP, UC_X86_REG_SS
+        X86RC_REG_GS, X86RC_REG_FS, X86RC_REG_ES, X86RC_REG_DS,
+        X86RC_REG_EDI, X86RC_REG_ESI, X86RC_REG_EBX, X86RC_REG_EDX, X86RC_REG_ECX, X86RC_REG_EAX,
+        X86RC_REG_EBP, X86RC_REG_EIP, X86RC_REG_CS, X86RC_REG_EFLAGS, X86RC_REG_ESP, X86RC_REG_SS
     };
 
-    const auto capture = [&](const size_t offset, const uc_x86_reg reg) {
+    const auto capture = [&](const size_t offset, const uint32_t reg) {
         write_field(offset, get_x86_reg_value(reg));
     };
 
@@ -517,29 +537,29 @@ void c_emulator_ctx::raise_exception(const uint32_t exception_code) {
             write_field(0x8C + i * 4, static_cast<uint32_t>(get_x86_reg_value(x86_regs[i])));
         }
     } else {
-        capture(0x78, UC_X86_REG_RAX);
-        capture(0x80, UC_X86_REG_RCX);
-        capture(0x88, UC_X86_REG_RDX);
-        capture(0x90, UC_X86_REG_RBX);
-        capture(0x98, UC_X86_REG_RSP);
-        capture(0xA0, UC_X86_REG_RBP);
-        capture(0xA8, UC_X86_REG_RSI);
-        capture(0xB0, UC_X86_REG_RDI);
-        capture(0xB8, UC_X86_REG_R8);
-        capture(0xC0, UC_X86_REG_R9);
-        capture(0xC8, UC_X86_REG_R10);
-        capture(0xD0, UC_X86_REG_R11);
-        capture(0xD8, UC_X86_REG_R12);
-        capture(0xE0, UC_X86_REG_R13);
-        capture(0xE8, UC_X86_REG_R14);
-        capture(0xF0, UC_X86_REG_R15);
-        capture(0xF8, UC_X86_REG_RIP);
+        capture(0x78, X86RC_REG_RAX);
+        capture(0x80, X86RC_REG_RCX);
+        capture(0x88, X86RC_REG_RDX);
+        capture(0x90, X86RC_REG_RBX);
+        capture(0x98, X86RC_REG_RSP);
+        capture(0xA0, X86RC_REG_RBP);
+        capture(0xA8, X86RC_REG_RSI);
+        capture(0xB0, X86RC_REG_RDI);
+        capture(0xB8, X86RC_REG_R8);
+        capture(0xC0, X86RC_REG_R9);
+        capture(0xC8, X86RC_REG_R10);
+        capture(0xD0, X86RC_REG_R11);
+        capture(0xD8, X86RC_REG_R12);
+        capture(0xE0, X86RC_REG_R13);
+        capture(0xE8, X86RC_REG_R14);
+        capture(0xF0, X86RC_REG_R15);
+        capture(0xF8, X86RC_REG_RIP);
 
-        write_field(0x44, static_cast<uint32_t>(get_x86_reg_value(UC_X86_REG_EFLAGS)));
+        write_field(0x44, static_cast<uint32_t>(get_x86_reg_value(X86RC_REG_EFLAGS)));
     }
 
     const auto check_write = [&](const uint64_t address, const void *data, const size_t size) {
-        if (uc_mem_write(m_uc, address, data, size) != UC_ERR_OK) {
+        if (x86rc_mem_write(m_uc, address, data, size) != X86RC_OK) {
             throw std::runtime_error("failed to write exception data");
         }
     };
@@ -559,45 +579,39 @@ void c_emulator_ctx::raise_exception(const uint32_t exception_code) {
         check_write(context_address, context.data(), context_size);
 
         for (const auto address : m_exception_handlers) {
-            if (uc_context_restore(m_uc, saved) != UC_ERR_OK) {
-                throw std::runtime_error("failed to restore exception context");
-            }
+            x86rc_context_restore(m_uc, saved);
 
             check_write(stack_pointer, &return_address, is_x86 ? 4 : 8);
 
-            set_x86_reg_value(is_x86 ? UC_X86_REG_ESP : UC_X86_REG_RSP, stack_pointer);
+            set_x86_reg_value(is_x86 ? X86RC_REG_ESP : X86RC_REG_RSP, stack_pointer);
             set_arg(0, pointers_address);
             set_pc(address);
 
             if (const auto err = emulate(address, return_address, 0);
-                err != UC_ERR_OK) {
+                err != X86RC_OK) {
                 throw std::runtime_error("exception handler failed to return");
             }
 
             if (m_stop_requested) {
                 const auto stopped_pc = get_pc();
 
-                if (uc_context_restore(m_uc, saved) != UC_ERR_OK) {
-                    throw std::runtime_error("failed to restore exception context");
-                }
+                x86rc_context_restore(m_uc, saved);
 
                 stop(stopped_pc);
                 return;
             }
 
-            if (static_cast<int32_t>(get_x86_reg_value(UC_X86_REG_EAX)) != -1) {
+            if (static_cast<int32_t>(get_x86_reg_value(X86RC_REG_EAX)) != -1) {
                 continue;
             }
 
-            if (uc_mem_read(m_uc, context_address, context.data(), context_size) != UC_ERR_OK) {
+            if (x86rc_mem_read(m_uc, context_address, context.data(), context_size) != X86RC_OK) {
                 throw std::runtime_error("failed to read exception context");
             }
 
-            if (uc_context_restore(m_uc, saved) != UC_ERR_OK) {
-                throw std::runtime_error("failed to restore exception context");
-            }
+            x86rc_context_restore(m_uc, saved);
 
-            const auto apply = [&](const size_t offset, const uc_x86_reg reg) {
+            const auto apply = [&](const size_t offset, const uint32_t reg) {
                 uint64_t value = 0;
                 memcpy(&value, context.data() + offset, sizeof(value));
                 set_x86_reg_value(reg, value);
@@ -610,53 +624,42 @@ void c_emulator_ctx::raise_exception(const uint32_t exception_code) {
                     set_x86_reg_value(x86_regs[i], value);
                 }
             } else {
-                apply(0x78, UC_X86_REG_RAX);
-                apply(0x80, UC_X86_REG_RCX);
-                apply(0x88, UC_X86_REG_RDX);
-                apply(0x90, UC_X86_REG_RBX);
-                apply(0x98, UC_X86_REG_RSP);
-                apply(0xA0, UC_X86_REG_RBP);
-                apply(0xA8, UC_X86_REG_RSI);
-                apply(0xB0, UC_X86_REG_RDI);
-                apply(0xB8, UC_X86_REG_R8);
-                apply(0xC0, UC_X86_REG_R9);
-                apply(0xC8, UC_X86_REG_R10);
-                apply(0xD0, UC_X86_REG_R11);
-                apply(0xD8, UC_X86_REG_R12);
-                apply(0xE0, UC_X86_REG_R13);
-                apply(0xE8, UC_X86_REG_R14);
-                apply(0xF0, UC_X86_REG_R15);
-                apply(0xF8, UC_X86_REG_RIP);
+                apply(0x78, X86RC_REG_RAX);
+                apply(0x80, X86RC_REG_RCX);
+                apply(0x88, X86RC_REG_RDX);
+                apply(0x90, X86RC_REG_RBX);
+                apply(0x98, X86RC_REG_RSP);
+                apply(0xA0, X86RC_REG_RBP);
+                apply(0xA8, X86RC_REG_RSI);
+                apply(0xB0, X86RC_REG_RDI);
+                apply(0xB8, X86RC_REG_R8);
+                apply(0xC0, X86RC_REG_R9);
+                apply(0xC8, X86RC_REG_R10);
+                apply(0xD0, X86RC_REG_R11);
+                apply(0xD8, X86RC_REG_R12);
+                apply(0xE0, X86RC_REG_R13);
+                apply(0xE8, X86RC_REG_R14);
+                apply(0xF0, X86RC_REG_R15);
+                apply(0xF8, X86RC_REG_RIP);
 
                 uint32_t eflags = 0;
                 memcpy(&eflags, context.data() + 0x44, sizeof(eflags));
-                set_x86_reg_value(UC_X86_REG_EFLAGS, eflags);
+                set_x86_reg_value(X86RC_REG_EFLAGS, eflags);
             }
 
             return;
         }
     } catch (...) {
-        uc_context_restore(m_uc, saved);
+        x86rc_context_restore(m_uc, saved);
         throw;
     }
 
-    if (uc_context_restore(m_uc, saved) != UC_ERR_OK) {
-        throw std::runtime_error("failed to restore original context");
-    }
+    x86rc_context_restore(m_uc, saved);
 }
 
 void c_emulator_ctx::run_thread(const uint64_t address, const uint64_t end, const uint64_t param) {
-    uc_context *saved = nullptr;
-
-    if (uc_context_alloc(m_uc, &saved) != UC_ERR_OK) {
-        throw std::runtime_error("failed to allocate thread context");
-    }
-
-    const std::unique_ptr<uc_context, decltype(&uc_context_free)> original(saved, uc_context_free);
-
-    if (uc_context_save(m_uc, saved) != UC_ERR_OK) {
-        throw std::runtime_error("failed to save thread context");
-    }
+    x86rc_context *saved = x86rc_context_save(m_uc);
+    const std::unique_ptr<x86rc_context, decltype(&x86rc_context_free)> original(saved, x86rc_context_free);
 
     constexpr uint32_t k_stack_size = 0x10000;
 
@@ -666,17 +669,17 @@ void c_emulator_ctx::run_thread(const uint64_t address, const uint64_t end, cons
     const auto sp = stack + k_stack_size - (is_x86 ? 8 : 0x28);
 
     try {
-        set_x86_reg_value(is_x86 ? UC_X86_REG_ESP : UC_X86_REG_RSP, sp);
+        set_x86_reg_value(is_x86 ? X86RC_REG_ESP : X86RC_REG_RSP, sp);
         set_arg(0, param);
         set_pc(address);
 
-        if (const auto err = emulate(address, end, 0); err != UC_ERR_OK) {
+        if (const auto err = emulate(address, end, 0); err != X86RC_OK) {
             throw std::runtime_error("thread emulation failed: " + std::to_string(err));
         }
     } catch (...) {
         m_hook_resume = hook_resume;
 
-        uc_context_restore(m_uc, saved);
+        x86rc_context_restore(m_uc, saved);
         free_storage(stack);
 
         throw;
@@ -686,12 +689,8 @@ void c_emulator_ctx::run_thread(const uint64_t address, const uint64_t end, cons
 
     m_hook_resume = m_stop_requested ? std::nullopt : hook_resume;
 
-    const auto err = uc_context_restore(m_uc, saved);
+    x86rc_context_restore(m_uc, saved);
     free_storage(stack);
-
-    if (err != UC_ERR_OK) {
-        throw std::runtime_error("failed to restore original context");
-    }
 
     if (m_stop_requested) {
         stop(stopped_pc);
@@ -731,15 +730,15 @@ const s_hooked_function* c_emulator_ctx::get_hook(const uint64_t address) {
 uint64_t c_emulator_ctx::map_dummy_module(const std::vector<uint8_t> &image, const std::string &name) const {
     const auto image_base = m_memory_manager->allocate_helper_stub(static_cast<uint32_t>(image.size()));
 
-    auto err = uc_mem_map(m_uc, image_base, page_up(image.size(), 0x1000), UC_PROT_READ);
+    auto err = x86rc_mem_map(m_uc, image_base, page_up(image.size(), 0x1000), X86RC_PERMISSION_READ);
 
-    if (err != UC_ERR_OK) {
+    if (err != X86RC_OK) {
         throw std::runtime_error("emulator ctx: failed to map dummy module: " + std::to_string(err));
     }
 
-    err = uc_mem_write(m_uc, image_base, image.data(), image.size());
+    err = x86rc_mem_write(m_uc, image_base, image.data(), image.size());
 
-    if (err != UC_ERR_OK) {
+    if (err != X86RC_OK) {
         throw std::runtime_error("emulator ctx: failed to write dummy module: " + std::to_string(err));
     }
 
@@ -752,12 +751,12 @@ void c_emulator_ctx::stop(const uint64_t address) {
     m_hook_resume.reset();
 
     set_pc(address);
-    uc_emu_stop(m_uc);
+    x86rc_emu_stop(m_uc);
 }
 
 void c_emulator_ctx::return_from_call(const uint32_t arg_count) {
     const auto is_x86 = get_arch() == e_architecture::k_x86;
-    const auto sp_reg = is_x86 ? UC_X86_REG_ESP : UC_X86_REG_RSP;
+    const auto sp_reg = is_x86 ? X86RC_REG_ESP : X86RC_REG_RSP;
     const auto sp = get_x86_reg_value(sp_reg);
     const auto address = is_x86 ? read<uint32_t>(sp).value() : read<uint64_t>(sp).value();
 
@@ -766,36 +765,41 @@ void c_emulator_ctx::return_from_call(const uint32_t arg_count) {
 
     m_hook_resume = address;
 
-    uc_emu_stop(m_uc);
+    x86rc_emu_stop(m_uc);
 }
 
-uc_err c_emulator_ctx::emulate(uint64_t start, const uint64_t end, const size_t count) {
+uint32_t c_emulator_ctx::emulate(uint64_t start, const uint64_t end, const size_t count) {
     if (!m_emulation_depth) {
         m_stop_requested = false;
     }
 
     ++m_emulation_depth;
-    auto result = UC_ERR_OK;
+    uint32_t result = X86RC_OK;
     try {
         while (!m_stop_requested) {
             m_hook_resume.reset();
-            result = uc_emu_start(m_uc, start, end, 0, count);
+            uint32_t reason = 0;
+            result = x86rc_emu_start(m_uc, start, end ? &end : nullptr, 0, count, &reason);
+
+            if (g_callback_error) {
+                std::rethrow_exception(std::exchange(g_callback_error, nullptr));
+            }
 
             if (m_stop_requested) {
                 m_hook_resume.reset();
-                if (result == UC_ERR_FETCH_PROT) {
-                    result = UC_ERR_OK;
+                if (result == X86RC_ERROR_FETCH_PROTECTED) {
+                    result = X86RC_OK;
                 }
                 break;
             }
 
-            if (!m_hook_resume || (result != UC_ERR_OK && result != UC_ERR_FETCH_PROT)) {
+            if (!m_hook_resume || (result != X86RC_OK && result != X86RC_ERROR_FETCH_PROTECTED)) {
                 break;
             }
 
             start = *m_hook_resume;
             set_pc(start);
-            result = UC_ERR_OK;
+            result = X86RC_OK;
             if (count == 1 || (end && start == end)) {
                 break;
             }
@@ -809,96 +813,84 @@ uc_err c_emulator_ctx::emulate(uint64_t start, const uint64_t end, const size_t 
 }
 
 void c_emulator_ctx::single_step(std::function<mem_callback_t> on_mem) {
-    uc_hook mem_trace;
+    std::array<size_t, 3> mem_traces{};
+
+    std::function<mem_callback_t> on_data_fault = [&](x86rc_engine *uc, const int32_t type, const uint64_t address,
+        const int size, const int64_t value) {
+        if (type != X86RC_ACCESS_FETCH_UNMAPPED && type != X86RC_ACCESS_FETCH_PROTECTED) {
+            on_mem(uc, type, address, size, value);
+        }
+    };
 
     if (on_mem) {
-        uc_hook_add(m_uc, &mem_trace, UC_HOOK_MEM_READ | UC_HOOK_MEM_READ_UNMAPPED |
-            UC_HOOK_MEM_READ_PROT | UC_HOOK_MEM_WRITE | UC_HOOK_MEM_WRITE_UNMAPPED | UC_HOOK_MEM_WRITE_PROT,
-            reinterpret_cast<void*>(mem_callback), reinterpret_cast<void*>(&on_mem), 1, 0);
+        x86rc_hook_mem(m_uc, X86RC_MEM_READ, 1, 0, mem_callback, &on_mem, &mem_traces[0]);
+        x86rc_hook_mem(m_uc, X86RC_MEM_WRITE, 1, 0, mem_callback, &on_mem, &mem_traces[1]);
+        x86rc_hook_mem(m_uc, X86RC_MEM_INVALID, 1, 0, mem_callback, &on_data_fault, &mem_traces[2]);
     }
 
-    uc_ctl_remove_cache(m_uc, 0, UINT64_MAX);
-    uc_ctl_flush_tb(m_uc);
-
-    if (const auto err = emulate(get_pc(), 0, 1); err != UC_ERR_OK) {
+    if (const auto err = emulate(get_pc(), 0, 1); err != X86RC_OK) {
         throw std::runtime_error("emulator ctx: failed to start single step emulation: " +
             std::to_string(err));
     }
 
     if (on_mem) {
-        uc_hook_del(m_uc, mem_trace);
+        for (const auto trace : mem_traces) {
+            x86rc_hook_remove(m_uc, trace);
+        }
     }
 }
 
 void c_emulator_ctx::run(const uint64_t start, const uint64_t end, std::function<code_callback_t> on_code,
     std::function<mem_callback_t> on_mem) {
     //
-    uc_hook code_trace, mem_trace;
-    auto err = UC_ERR_OK;
+    size_t code_trace = 0;
+    std::array<size_t, 2> mem_traces{};
 
     // if code callback function was provided, set up single step hook
     if (on_code) {
-        err = uc_hook_add(m_uc, &code_trace, UC_HOOK_CODE, reinterpret_cast<void*>(code_callback),
-            reinterpret_cast<void*>(&on_code), 1, 0);
-
-        if (err != UC_ERR_OK) {
-            throw std::runtime_error("emulator ctx: failed to place code hook: " +
-                std::to_string(err));
-        }
+        code_trace = x86rc_hook_code(m_uc, 1, 0, code_callback, &on_code);
     }
 
     // if memory callback function was provided, set up single step hook
     if (on_mem) {
-        err = uc_hook_add(m_uc, &mem_trace, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, reinterpret_cast<void*>(mem_callback),
-            on_mem ? reinterpret_cast<void*>(&on_mem) : nullptr, 1, 0);
-
-        if (err != UC_ERR_OK) {
-            throw std::runtime_error("emulator ctx: failed to place mem hook: " +
-                std::to_string(err));
-        }
+        x86rc_hook_mem(m_uc, X86RC_MEM_READ, 1, 0, mem_callback, &on_mem, &mem_traces[0]);
+        x86rc_hook_mem(m_uc, X86RC_MEM_WRITE, 1, 0, mem_callback, &on_mem, &mem_traces[1]);
     }
 
-    uc_ctl_remove_cache(m_uc, 0, UINT64_MAX);
-    uc_ctl_flush_tb(m_uc);
+    const auto err = emulate(start, end, 0);
 
-    err = emulate(start, end, 0);
-
-    if (err != UC_ERR_OK) {
+    if (err != X86RC_OK) {
         /*
         printf("failed at 0x%llX , rsi - 0x%llX , rdi - 0x%llX , rax - 0x%llX , rbx - 0x%llX , r10 - 0x%llX, rbp - 0x%llX,"
                " r15 - 0x%llX, rcx - 0x%llX, r12 - 0x%llX\n",
             get_pc(),
-            get_x86_reg_value(UC_X86_REG_RSI), get_x86_reg_value(UC_X86_REG_RDI), get_x86_reg_value(UC_X86_REG_RAX),
-            get_x86_reg_value(UC_X86_REG_RBX), get_x86_reg_value(UC_X86_REG_R10), get_x86_reg_value(UC_X86_REG_RBP),
-            get_x86_reg_value(UC_X86_REG_R15), get_x86_reg_value(UC_X86_REG_RCX), get_x86_reg_value(UC_X86_REG_R12));*/
+            get_x86_reg_value(X86RC_REG_RSI), get_x86_reg_value(X86RC_REG_RDI), get_x86_reg_value(X86RC_REG_RAX),
+            get_x86_reg_value(X86RC_REG_RBX), get_x86_reg_value(X86RC_REG_R10), get_x86_reg_value(X86RC_REG_RBP),
+            get_x86_reg_value(X86RC_REG_R15), get_x86_reg_value(X86RC_REG_RCX), get_x86_reg_value(X86RC_REG_R12));*/
 
         throw std::runtime_error("emulation error: " + std::to_string(err));
     }
 
     // remove callbacks
     if (on_code) {
-        uc_hook_del(m_uc, code_trace);
+        x86rc_hook_remove(m_uc, code_trace);
     }
 
     if (on_mem) {
-        uc_hook_del(m_uc, mem_trace);
+        for (const auto trace : mem_traces) {
+            x86rc_hook_remove(m_uc, trace);
+        }
     }
 }
 
 uint64_t c_emulator_ctx::get_pc() const {
     switch (m_emulator->get_arch()) {
         case e_architecture::k_x86: {
-            uint32_t eip;
-            uc_reg_read(m_uc, UC_X86_REG_EIP, &eip);
-
-            return eip;
+            return get_x86_reg_value(X86RC_REG_EIP);
         }
 
         case e_architecture::k_amd64: {
-            uint64_t rip;
-            uc_reg_read(m_uc, UC_X86_REG_RIP, &rip);
-
-            return rip;
+            return get_x86_reg_value(X86RC_REG_RIP);
         }
 
         default:
@@ -910,13 +902,13 @@ uint64_t c_emulator_ctx::get_pc() const {
 void c_emulator_ctx::set_pc(const uint64_t new_pc) const {
     switch (m_emulator->get_arch()) {
         case e_architecture::k_amd64: {
-            uc_reg_write(m_uc, UC_X86_REG_RIP, &new_pc);
+            x86rc_reg_write(m_uc, X86RC_REG_RIP, new_pc);
             break;
         }
 
         case e_architecture::k_x86: {
             const auto eip = static_cast<uint32_t>(new_pc);
-            uc_reg_write(m_uc, UC_X86_REG_EIP, &eip);
+            x86rc_reg_write(m_uc, X86RC_REG_EIP, eip);
             break;
         }
 
@@ -967,7 +959,7 @@ uint64_t c_emulator_ctx::reallocate_heap(const uint64_t address, const uint64_t 
         if (flags & 0x8 && size > entry_size) {
             const std::vector<uint8_t> zeros(size - entry_size, 0);
 
-            if (uc_mem_write(m_uc, address + entry_size, zeros.data(), zeros.size()) != UC_ERR_OK) {
+            if (x86rc_mem_write(m_uc, address + entry_size, zeros.data(), zeros.size()) != X86RC_OK) {
                 return 0;
             }
         }
@@ -981,7 +973,7 @@ uint64_t c_emulator_ctx::reallocate_heap(const uint64_t address, const uint64_t 
     }
 
     std::vector<uint8_t> contents(entry_size);
-    if (!contents.empty() && uc_mem_read(m_uc, address, contents.data(), contents.size()) != UC_ERR_OK) {
+    if (!contents.empty() && x86rc_mem_read(m_uc, address, contents.data(), contents.size()) != X86RC_OK) {
         return 0;
     }
 
@@ -990,7 +982,7 @@ uint64_t c_emulator_ctx::reallocate_heap(const uint64_t address, const uint64_t 
         return 0;
     }
 
-    if ((!contents.empty() && uc_mem_write(m_uc, replacement, contents.data(), contents.size()) != UC_ERR_OK) ||
+    if ((!contents.empty() && x86rc_mem_write(m_uc, replacement, contents.data(), contents.size()) != X86RC_OK) ||
         !free_heap(address)) {
         //
         free_heap(replacement);
@@ -1004,8 +996,8 @@ uint64_t c_emulator_ctx::allocate_storage(const uint32_t size, const std::string
     const auto region_base = m_memory_manager->allocate_helper_stub(size);
     const auto aligned_size = m_memory_manager->get_region_size(region_base);
 
-    if (const auto err = uc_mem_map(m_uc, region_base, aligned_size, UC_PROT_ALL);
-        err != UC_ERR_OK) {
+    if (const auto err = x86rc_mem_map(m_uc, region_base, aligned_size, X86RC_PERMISSION_ALL);
+        err != X86RC_OK) {
         //
         m_memory_manager->free_region(region_base);
         throw std::runtime_error("emulator ctx: failed to allocate region: " + std::to_string(err));
@@ -1030,7 +1022,7 @@ bool c_emulator_ctx::free_storage(const uint64_t address) {
     }
 
     if (const auto size = m_memory_manager->get_region_size(address);
-        !size || uc_mem_unmap(m_uc, address, size) != UC_ERR_OK) {
+        !size || x86rc_mem_unmap(m_uc, address, size) != X86RC_OK) {
         //
         return false;
     }
@@ -1080,9 +1072,9 @@ uint64_t c_emulator_ctx::allocate_virtual(const uint64_t address, const uint64_t
             continue;
         }
 
-        if (uc_mem_map(m_uc, entry->first + page * 0x1000, 0x1000, UC_PROT_ALL) != UC_ERR_OK) {
+        if (x86rc_mem_map(m_uc, entry->first + page * 0x1000, 0x1000, X86RC_PERMISSION_ALL) != X86RC_OK) {
             for (const auto mapped_page : mapped_pages) {
-                uc_mem_unmap(m_uc, entry->first + mapped_page * 0x1000, 0x1000);
+                x86rc_mem_unmap(m_uc, entry->first + mapped_page * 0x1000, 0x1000);
                 entry->second.m_committed_pages[mapped_page] = false;
             }
 
@@ -1122,7 +1114,7 @@ bool c_emulator_ctx::free_virtual(const uint64_t address, const uint64_t size, c
 
         const auto page_address = entry->first + page * 0x1000;
 
-        if (uc_mem_unmap(m_uc, page_address, 0x1000) != UC_ERR_OK) {
+        if (x86rc_mem_unmap(m_uc, page_address, 0x1000) != X86RC_OK) {
             return false;
         }
 
@@ -1151,7 +1143,7 @@ void c_emulator_ctx::initialize_windows_ldr() const {
     const auto read_ptr = [&](uint64_t address) -> uint64_t {
         uint64_t value = 0;
 
-        if (uc_mem_read(uc, address, &value, ptr_size) != UC_ERR_OK) {
+        if (x86rc_mem_read(uc, address, &value, ptr_size) != X86RC_OK) {
             throw std::runtime_error("failed to read Windows loader memory");
         }
 
@@ -1159,7 +1151,7 @@ void c_emulator_ctx::initialize_windows_ldr() const {
     };
 
     const auto write = [&](uint64_t address, const void *data, size_t size) {
-        if (uc_mem_write(uc, address, data, size) != UC_ERR_OK) {
+        if (x86rc_mem_write(uc, address, data, size) != X86RC_OK) {
             throw std::runtime_error("failed to write Windows loader memory");
         }
     };
@@ -1172,14 +1164,13 @@ void c_emulator_ctx::initialize_windows_ldr() const {
         write(address, &value, ptr_size);
     };
 
-    uc_x86_msr msr{};
-    msr.rid = static_cast<uint32_t>(unthemidator::windows::e_msr::k_ia32_gs_base);
+    uint64_t gs_base = 0;
 
-    if (!is_x86 && uc_reg_read(uc, UC_X86_REG_MSR, &msr) != UC_ERR_OK) {
+    if (!is_x86 && x86rc_reg_read(uc, X86RC_REG_GS_BASE, &gs_base) != X86RC_OK) {
         throw std::runtime_error("failed to read GS base");
     }
 
-    const uint64_t teb_base = is_x86 ? m_memory_manager->get_address_by_tag("TEB").value() : msr.value;
+    const uint64_t teb_base = is_x86 ? m_memory_manager->get_address_by_tag("TEB").value() : gs_base;
     const uint64_t peb_base = read_ptr(teb_base + (is_x86 ? 0x30 : 0x60));
     const uint64_t ldr_base = read_ptr(peb_base + (is_x86 ? 0x0C : 0x18));
 
@@ -1202,7 +1193,7 @@ void c_emulator_ctx::initialize_windows_ldr() const {
     uint32_t image_size = 0;
 
     const auto read = [&](uint64_t address, void *data, size_t size) {
-        if (uc_mem_read(uc, address, data, size) != UC_ERR_OK) {
+        if (x86rc_mem_read(uc, address, data, size) != X86RC_OK) {
             throw std::runtime_error("failed to read ntdll.dll headers");
         }
     };
@@ -1296,7 +1287,7 @@ void c_emulator_ctx::initialize_windows_ldr() const {
         k_base_name, sizeof(k_base_name));
 
     // Map and populate LDR_DATA_TABLE_ENTRY and both Unicode strings
-    if (uc_mem_map(uc, entry_base, k_page_size, UC_PROT_READ | UC_PROT_WRITE) != UC_ERR_OK) {
+    if (x86rc_mem_map(uc, entry_base, k_page_size, X86RC_PERMISSION_READ | X86RC_PERMISSION_WRITE) != X86RC_OK) {
         throw std::runtime_error("failed to map LDR entry");
     }
 

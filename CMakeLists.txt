@@ -33,11 +33,18 @@ set(ZYDIS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(ZYDIS_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
 set(ZYDIS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 
-set(UNICORN_ARCH "x86" CACHE STRING "Enabled unicorn architectures" FORCE)
-set(UNICORN_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(X86RC_EMU_DIR "${CMAKE_CURRENT_SOURCE_DIR}/dependencies/x86rc-emu" CACHE PATH "")
+set(X86RC_EMU_LIBRARY
+        "${CMAKE_CURRENT_BINARY_DIR}/x86rc-emu/release/${CMAKE_STATIC_LIBRARY_PREFIX}x86rc_emu_c${CMAKE_STATIC_LIBRARY_SUFFIX}")
 
 add_subdirectory(dependencies/zydis)
-add_subdirectory(dependencies/unicorn)
+
+add_custom_target(x86rc_emu
+        COMMAND cargo build --release --locked
+        --manifest-path "${X86RC_EMU_DIR}/bindings/c/Cargo.toml"
+        --target-dir "${CMAKE_CURRENT_BINARY_DIR}/x86rc-emu"
+        BYPRODUCTS "${X86RC_EMU_LIBRARY}"
+)
 
 add_executable(unthemidator
         src/main.cpp
@@ -79,11 +86,15 @@ add_executable(unthemidator
 target_include_directories(unthemidator PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>
+        "${X86RC_EMU_DIR}/bindings/c/include"
 )
+
+add_dependencies(unthemidator x86rc_emu)
 
 target_link_libraries(unthemidator PRIVATE
         Zydis
-        unicorn
+        "${X86RC_EMU_LIBRARY}"
+        $<IF:$<BOOL:${WIN32}>,ntdll,pthread;dl>
         project_warnings
 )
 

@@ -13,7 +13,7 @@ using namespace unthemidator::windows;
 
 namespace {
 
-void setup_x86_segments(uc_engine *uc, c_memory_manager *memory_manager, const uint32_t fs_base, const bool kernel) {
+void setup_x86_segments(x86rc_engine *uc, c_memory_manager *memory_manager, const uint32_t fs_base, const bool kernel) {
     const auto gdt_base = memory_manager->allocate_helper_stub(0x1000);
 
     if (gdt_base > UINT32_MAX - 0x1000) {
@@ -33,23 +33,24 @@ void setup_x86_segments(uc_engine *uc, c_memory_manager *memory_manager, const u
     gdt[3] = descriptor(fs_base, kernel ? 0x92 : 0xF2);
     gdt[4] = descriptor(0, 0x92);
 
-    auto last_error = uc_mem_map(uc, gdt_base, 0x1000, UC_PROT_READ | UC_PROT_WRITE);
+    auto last_error = x86rc_mem_map(uc, gdt_base, 0x1000, X86RC_PERMISSION_READ | X86RC_PERMISSION_WRITE);
 
-    if (last_error != UC_ERR_OK) {
+    if (last_error != X86RC_OK) {
         throw std::runtime_error("[uc] GDT map failed: " + std::to_string(last_error));
     }
 
-    last_error = uc_mem_write(uc, gdt_base, gdt.data(), sizeof(gdt));
+    last_error = x86rc_mem_write(uc, gdt_base, gdt.data(), sizeof(gdt));
 
-    if (last_error != UC_ERR_OK) {
+    if (last_error != X86RC_OK) {
         throw std::runtime_error("[uc] GDT write failed: " + std::to_string(last_error));
     }
 
-    uc_x86_mmr gdtr{};
-    gdtr.base = gdt_base;
-    gdtr.limit = sizeof(gdt) - 1;
+    std::array<uint8_t, 24> gdtr{};
+    const uint16_t gdt_limit = sizeof(gdt) - 1;
+    std::memcpy(gdtr.data() + 8, &gdt_base, sizeof(gdt_base));
+    std::memcpy(gdtr.data() + 16, &gdt_limit, sizeof(gdt_limit));
 
-    if (uc_reg_write(uc, UC_X86_REG_GDTR, &gdtr) != UC_ERR_OK) {
+    if (x86rc_reg_write_long(uc, X86RC_REG_GDTR, gdtr.data(), gdtr.size()) != X86RC_OK) {
         throw std::runtime_error("[uc] GDTR initialization failed");
     }
 
@@ -59,9 +60,9 @@ void setup_x86_segments(uc_engine *uc, c_memory_manager *memory_manager, const u
     const uint16_t fs = (3 << 3) | privilege;
     const uint16_t ss = 4 << 3; // unicorn keeps CPL 0 when writing CS
 
-    if (uc_reg_write(uc, UC_X86_REG_CS, &cs) != UC_ERR_OK || uc_reg_write(uc, UC_X86_REG_DS, &ds) != UC_ERR_OK ||
-        uc_reg_write(uc, UC_X86_REG_SS, &ss) != UC_ERR_OK || uc_reg_write(uc, UC_X86_REG_ES, &ds) != UC_ERR_OK ||
-        uc_reg_write(uc, UC_X86_REG_GS, &ds) != UC_ERR_OK || uc_reg_write(uc, UC_X86_REG_FS, &fs) != UC_ERR_OK) {
+    if (x86rc_reg_write(uc, X86RC_REG_CS, cs) != X86RC_OK || x86rc_reg_write(uc, X86RC_REG_DS, ds) != X86RC_OK ||
+        x86rc_reg_write(uc, X86RC_REG_SS, ss) != X86RC_OK || x86rc_reg_write(uc, X86RC_REG_ES, ds) != X86RC_OK ||
+        x86rc_reg_write(uc, X86RC_REG_GS, ds) != X86RC_OK || x86rc_reg_write(uc, X86RC_REG_FS, fs) != X86RC_OK) {
         throw std::runtime_error("[uc] x86 segment initialization failed");
     }
 }
@@ -89,12 +90,13 @@ c_emulator::c_emulator(const e_architecture architecture, const e_platform platf
 }
 
 std::shared_ptr<c_emulator_ctx> c_emulator::create_context() {
-    const auto uc = create_uc_engine();
+    const auto uc = create_x86rc_engine();
 
-    // Share the memory manager's backing page so updates are visible immediately.
-    if (uc_mem_map_ptr(uc, c_memory::k_shared_data_base, c_memory::k_shared_data_size, UC_PROT_READ,
-        const_cast<s_kuser_shared_data*>(&m_memory_manager->get_shared_data())) != UC_ERR_OK) {
-        uc_close(uc);
+    const auto& shared_data = m_memory_manager->get_shared_data();
+
+    if (x86rc_mem_map(uc, c_memory::k_shared_data_base, c_memory::k_shared_data_size, X86RC_PERMISSION_READ) != X86RC_OK ||
+        x86rc_mem_write(uc, c_memory::k_shared_data_base, &shared_data, sizeof(shared_data)) != X86RC_OK) {
+        x86rc_close(uc);
         throw std::runtime_error("emulator: failed to map KUSER_SHARED_DATA");
     }
 
@@ -108,27 +110,27 @@ std::shared_ptr<c_emulator_ctx> c_emulator::create_context() {
     }
 
     // map binary dump
-    auto last_error = uc_mem_map(uc, m_memory_manager->get_image_base(),
-        m_memory_manager->get_image_size(), UC_PROT_ALL);
+    auto last_error = x86rc_mem_map(uc, m_memory_manager->get_image_base(),
+        m_memory_manager->get_image_size(), X86RC_PERMISSION_ALL);
 
-    if (last_error != UC_ERR_OK) {
+    if (last_error != X86RC_OK) {
         throw std::runtime_error("[uc] map #1 failed: " + std::to_string(last_error));
     }
 
     const auto& mapped_image = m_memory_manager->get_mapped_image();
 
-    last_error = uc_mem_write(uc, m_memory_manager->get_image_base(), mapped_image.data(),
+    last_error = x86rc_mem_write(uc, m_memory_manager->get_image_base(), mapped_image.data(),
         mapped_image.size());
 
-    if (last_error != UC_ERR_OK) {
+    if (last_error != X86RC_OK) {
         throw std::runtime_error("[uc] write #1 failed: " + std::to_string(last_error));
     }
 
     // map stack dump
-    last_error = uc_mem_map(uc, m_memory_manager->get_stack_base(), m_memory_manager->get_stack_size(),
-        UC_PROT_READ | UC_PROT_WRITE);
+    last_error = x86rc_mem_map(uc, m_memory_manager->get_stack_base(), m_memory_manager->get_stack_size(),
+        X86RC_PERMISSION_READ | X86RC_PERMISSION_WRITE);
 
-    if (last_error != UC_ERR_OK) {
+    if (last_error != X86RC_OK) {
         throw std::runtime_error("[uc] map #2 failed: " + std::to_string(last_error));
     }
 
@@ -144,8 +146,8 @@ std::shared_ptr<c_emulator_ctx> c_emulator::create_context() {
             const auto esp = static_cast<uint32_t>(m_memory_manager->get_initial_stack_pointer());
             const auto ebp = static_cast<uint32_t>(m_memory_manager->get_stack_base());
 
-            uc_reg_write(uc, UC_X86_REG_ESP, &esp);
-            uc_reg_write(uc, UC_X86_REG_EBP, &ebp);
+            x86rc_reg_write(uc, X86RC_REG_ESP, esp);
+            x86rc_reg_write(uc, X86RC_REG_EBP, ebp);
 
             break;
         }
@@ -154,8 +156,8 @@ std::shared_ptr<c_emulator_ctx> c_emulator::create_context() {
             const auto rsp = m_memory_manager->get_initial_stack_pointer();
             const auto rbp = m_memory_manager->get_stack_base();
 
-            uc_reg_write(uc, UC_X86_REG_RSP, &rsp);
-            uc_reg_write(uc, UC_X86_REG_RBP, &rbp);
+            x86rc_reg_write(uc, X86RC_REG_RSP, rsp);
+            x86rc_reg_write(uc, X86RC_REG_RBP, rbp);
 
             break;
         }
@@ -219,24 +221,18 @@ uint32_t c_emulator::get_instr_length(const uint64_t address) {
     return instruction.length;
 }
 
-uc_engine* c_emulator::create_uc_engine() const {
-    uc_engine *uc = nullptr;
+x86rc_engine* c_emulator::create_x86rc_engine() const {
+    x86rc_engine *uc = nullptr;
 
     // create unicorn engine instance
     switch (m_architecture) {
         case e_architecture::k_x86: {
-            if (uc_open(UC_ARCH_X86, UC_MODE_32, &uc) != UC_ERR_OK) {
-                throw std::runtime_error("uc_open failed");
-            }
-
+            uc = x86rc_open(X86RC_MODE_32);
             break;
         }
 
         case e_architecture::k_amd64: {
-            if (uc_open(UC_ARCH_X86, UC_MODE_64, &uc) != UC_ERR_OK) {
-                throw std::runtime_error("uc_open failed");
-            }
-
+            uc = x86rc_open(X86RC_MODE_64);
             break;
         }
 
@@ -244,17 +240,14 @@ uc_engine* c_emulator::create_uc_engine() const {
             throw std::runtime_error("emulator: unsupported architecture");
     }
 
-    // map virtual addresses to physical addresses to allow custom virtual regions mapping
-    if (uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL)) {
-        throw std::runtime_error("failed to set TLB to virtual");
+    if (!uc) {
+        throw std::runtime_error("x86rc_open failed");
     }
-
-    uc_ctl_flush_tlb(uc);
 
     return uc;
 }
 
-void c_emulator::setup_windows_env(uc_engine *uc) const {
+void c_emulator::setup_windows_env(x86rc_engine *uc) const {
     if (m_architecture == e_architecture::k_x86) {
         std::array<uint8_t, 0x1000> peb{};
         std::array<uint8_t, 0x1000> teb{};
@@ -286,27 +279,27 @@ void c_emulator::setup_windows_env(uc_engine *uc) const {
         write32(teb, 0x24, k_thread_id);
 
         // allocate memory regions for windows structs in unicorn
-        auto last_error = uc_mem_map(uc, ldr_data_base, 0x1000, UC_PROT_READ | UC_PROT_WRITE);
+        auto last_error = x86rc_mem_map(uc, ldr_data_base, 0x1000, X86RC_PERMISSION_READ | X86RC_PERMISSION_WRITE);
 
-        if (last_error != UC_ERR_OK) {
+        if (last_error != X86RC_OK) {
             throw std::runtime_error("[uc] map #1 failed: " + std::to_string(last_error));
         }
 
-        last_error = uc_mem_map(uc, peb_base, 0x1000, UC_PROT_READ | UC_PROT_WRITE);
+        last_error = x86rc_mem_map(uc, peb_base, 0x1000, X86RC_PERMISSION_READ | X86RC_PERMISSION_WRITE);
 
-        if (last_error != UC_ERR_OK) {
+        if (last_error != X86RC_OK) {
             throw std::runtime_error("[uc] map #2 failed: " + std::to_string(last_error));
         }
 
-        last_error = uc_mem_map(uc, teb_base, 0x1000, UC_PROT_READ | UC_PROT_WRITE);
+        last_error = x86rc_mem_map(uc, teb_base, 0x1000, X86RC_PERMISSION_READ | X86RC_PERMISSION_WRITE);
 
-        if (last_error != UC_ERR_OK) {
+        if (last_error != X86RC_OK) {
             throw std::runtime_error("[uc] map #3 failed: " + std::to_string(last_error));
         }
 
-        uc_mem_write(uc, ldr_data_base, ldr_data.data(), ldr_data.size());
-        uc_mem_write(uc, peb_base, peb.data(), peb.size());
-        uc_mem_write(uc, teb_base, teb.data(), teb.size());
+        x86rc_mem_write(uc, ldr_data_base, ldr_data.data(), ldr_data.size());
+        x86rc_mem_write(uc, peb_base, peb.data(), peb.size());
+        x86rc_mem_write(uc, teb_base, teb.data(), teb.size());
 
         setup_x86_segments(uc, m_memory_manager.get(), static_cast<uint32_t>(teb_base), false);
     } else {
@@ -334,57 +327,53 @@ void c_emulator::setup_windows_env(uc_engine *uc) const {
         *reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(&teb) + 0x48) = k_thread_id;
 
         // allocate memory regions for windows structs in unicorn
-        auto last_error = uc_mem_map(uc, ldr_data_base, 0x1000, UC_PROT_READ | UC_PROT_WRITE);
+        auto last_error = x86rc_mem_map(uc, ldr_data_base, 0x1000, X86RC_PERMISSION_READ | X86RC_PERMISSION_WRITE);
 
-        if (last_error != UC_ERR_OK) {
+        if (last_error != X86RC_OK) {
             throw std::runtime_error("[uc] map #1 failed: " + std::to_string(last_error));
         }
 
-        last_error = uc_mem_map(uc, peb_base, peb_size, UC_PROT_READ | UC_PROT_WRITE);
+        last_error = x86rc_mem_map(uc, peb_base, peb_size, X86RC_PERMISSION_READ | X86RC_PERMISSION_WRITE);
 
-        if (last_error != UC_ERR_OK) {
+        if (last_error != X86RC_OK) {
             throw std::runtime_error("[uc] map #2 failed: " + std::to_string(last_error));
         }
 
-        last_error = uc_mem_map(uc, teb_base, teb_size, UC_PROT_READ | UC_PROT_WRITE);
+        last_error = x86rc_mem_map(uc, teb_base, teb_size, X86RC_PERMISSION_READ | X86RC_PERMISSION_WRITE);
 
-        if (last_error != UC_ERR_OK) {
+        if (last_error != X86RC_OK) {
             throw std::runtime_error("[uc] map #3 failed: " + std::to_string(last_error));
         }
 
-        uc_mem_write(uc, ldr_data_base, &ldr_data, sizeof(ldr_data));
-        uc_mem_write(uc, peb_base, &peb, sizeof(peb));
-        uc_mem_write(uc, teb_base, &teb, sizeof(teb));
+        x86rc_mem_write(uc, ldr_data_base, &ldr_data, sizeof(ldr_data));
+        x86rc_mem_write(uc, peb_base, &peb, sizeof(peb));
+        x86rc_mem_write(uc, teb_base, &teb, sizeof(teb));
 
         // write MSR with TEB base addr
-        uc_x86_msr msr{};
-        msr.rid = static_cast<uint32_t>(e_msr::k_ia32_gs_base);
-        msr.value = teb_base;
-
-        uc_reg_write(uc, UC_X86_REG_MSR, &msr);
+        x86rc_reg_write(uc, X86RC_REG_GS_BASE, teb_base);
     }
 
     if (m_architecture == e_architecture::k_amd64) {
         // create segment registers
         s_segment_selector cs = {};
         cs.fields.index = 1;
-        uc_reg_write(uc, UC_X86_REG_CS, &cs.all);
+        x86rc_reg_write(uc, X86RC_REG_CS, cs.all);
 
         s_segment_selector ds = {};
         ds.fields.index = 2;
-        uc_reg_write(uc, UC_X86_REG_DS, &ds.all);
+        x86rc_reg_write(uc, X86RC_REG_DS, ds.all);
 
         s_segment_selector ss = {};
         ss.fields.index = 2;
-        uc_reg_write(uc, UC_X86_REG_SS, &ss.all);
+        x86rc_reg_write(uc, X86RC_REG_SS, ss.all);
 
         s_segment_selector es = {};
         es.fields.index = 2;
-        uc_reg_write(uc, UC_X86_REG_ES, &es.all);
+        x86rc_reg_write(uc, X86RC_REG_ES, es.all);
 
         s_segment_selector gs = {};
         gs.fields.index = 2;
-        uc_reg_write(uc, UC_X86_REG_GS, &gs.all);
+        x86rc_reg_write(uc, X86RC_REG_GS, gs.all);
     }
 
     s_flag_register eflags = {};
@@ -392,10 +381,10 @@ void c_emulator::setup_windows_env(uc_engine *uc) const {
     eflags.fields.intf = 1;
     eflags.fields.reserved1 = 1;
 
-    uc_reg_write(uc, UC_X86_REG_EFLAGS, &eflags.all);
+    x86rc_reg_write(uc, X86RC_REG_EFLAGS, eflags.all);
 }
 
-void c_emulator::setup_windows_kernel_env(uc_engine *uc) const {
+void c_emulator::setup_windows_kernel_env(x86rc_engine *uc) const {
     if (m_architecture == e_architecture::k_x86) {
         std::array<uint8_t, 0x1000> kpcr{};
         std::array<uint8_t, 0x1000> kthread{};
@@ -422,20 +411,20 @@ void c_emulator::setup_windows_kernel_env(uc_engine *uc) const {
         write32(kpcr, 0x124, static_cast<uint32_t>(kthread_base));
 
         // allocate memory regions for kernel structs in unicorn
-        auto last_error = uc_mem_map(uc, kpcr_base, 0x1000, UC_PROT_READ | UC_PROT_WRITE);
+        auto last_error = x86rc_mem_map(uc, kpcr_base, 0x1000, X86RC_PERMISSION_READ | X86RC_PERMISSION_WRITE);
 
-        if (last_error != UC_ERR_OK) {
+        if (last_error != X86RC_OK) {
             throw std::runtime_error("[uc] map #1 failed: " + std::to_string(last_error));
         }
 
-        last_error = uc_mem_map(uc, kthread_base, 0x1000, UC_PROT_READ | UC_PROT_WRITE);
+        last_error = x86rc_mem_map(uc, kthread_base, 0x1000, X86RC_PERMISSION_READ | X86RC_PERMISSION_WRITE);
 
-        if (last_error != UC_ERR_OK) {
+        if (last_error != X86RC_OK) {
             throw std::runtime_error("[uc] map #2 failed: " + std::to_string(last_error));
         }
 
-        uc_mem_write(uc, kpcr_base, kpcr.data(), kpcr.size());
-        uc_mem_write(uc, kthread_base, kthread.data(), kthread.size());
+        x86rc_mem_write(uc, kpcr_base, kpcr.data(), kpcr.size());
+        x86rc_mem_write(uc, kthread_base, kthread.data(), kthread.size());
 
         setup_x86_segments(uc, m_memory_manager.get(), static_cast<uint32_t>(kpcr_base), true);
     } else {
@@ -461,27 +450,23 @@ void c_emulator::setup_windows_kernel_env(uc_engine *uc) const {
         *reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(&kthread) + 0x220) = kthread_base;
 
         // allocate memory regions for kernel structs in unicorn
-        auto last_error = uc_mem_map(uc, kpcr_base, kpcr_size, UC_PROT_READ | UC_PROT_WRITE);
+        auto last_error = x86rc_mem_map(uc, kpcr_base, kpcr_size, X86RC_PERMISSION_READ | X86RC_PERMISSION_WRITE);
 
-        if (last_error != UC_ERR_OK) {
+        if (last_error != X86RC_OK) {
             throw std::runtime_error("[uc] map #1 failed: " + std::to_string(last_error));
         }
 
-        last_error = uc_mem_map(uc, kthread_base, kthread_size, UC_PROT_READ | UC_PROT_WRITE);
+        last_error = x86rc_mem_map(uc, kthread_base, kthread_size, X86RC_PERMISSION_READ | X86RC_PERMISSION_WRITE);
 
-        if (last_error != UC_ERR_OK) {
+        if (last_error != X86RC_OK) {
             throw std::runtime_error("[uc] map #2 failed: " + std::to_string(last_error));
         }
 
-        uc_mem_write(uc, kpcr_base, &kpcr, sizeof(kpcr));
-        uc_mem_write(uc, kthread_base, &kthread, sizeof(kthread));
+        x86rc_mem_write(uc, kpcr_base, &kpcr, sizeof(kpcr));
+        x86rc_mem_write(uc, kthread_base, &kthread, sizeof(kthread));
 
         // write MSR with KPCR base addr
-        uc_x86_msr msr{};
-        msr.rid = static_cast<uint32_t>(e_msr::k_ia32_gs_base);
-        msr.value = kpcr_base;
-
-        uc_reg_write(uc, UC_X86_REG_MSR, &msr);
+        x86rc_reg_write(uc, X86RC_REG_GS_BASE, kpcr_base);
     }
 
     if (m_architecture == e_architecture::k_amd64) {
@@ -489,23 +474,23 @@ void c_emulator::setup_windows_kernel_env(uc_engine *uc) const {
         s_segment_selector cs = {};
         cs.fields.index = 1;
         cs.fields.rpl = 0;
-        uc_reg_write(uc, UC_X86_REG_CS, &cs.all);
+        x86rc_reg_write(uc, X86RC_REG_CS, cs.all);
 
         s_segment_selector ds = {};
         ds.fields.index = 2;
-        uc_reg_write(uc, UC_X86_REG_DS, &ds.all);
+        x86rc_reg_write(uc, X86RC_REG_DS, ds.all);
 
         s_segment_selector ss = {};
         ss.fields.index = 2;
-        uc_reg_write(uc, UC_X86_REG_SS, &ss.all);
+        x86rc_reg_write(uc, X86RC_REG_SS, ss.all);
 
         s_segment_selector es = {};
         es.fields.index = 2;
-        uc_reg_write(uc, UC_X86_REG_ES, &es.all);
+        x86rc_reg_write(uc, X86RC_REG_ES, es.all);
 
         s_segment_selector gs = {};
         gs.fields.index = 2;
-        uc_reg_write(uc, UC_X86_REG_GS, &gs.all);
+        x86rc_reg_write(uc, X86RC_REG_GS, gs.all);
     }
 
     s_flag_register eflags = {};
@@ -513,5 +498,5 @@ void c_emulator::setup_windows_kernel_env(uc_engine *uc) const {
     eflags.fields.intf = 1;
     eflags.fields.reserved1 = 1;
 
-    uc_reg_write(uc, UC_X86_REG_EFLAGS, &eflags.all);
+    x86rc_reg_write(uc, X86RC_REG_EFLAGS, eflags.all);
 }

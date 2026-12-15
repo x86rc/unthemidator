@@ -76,8 +76,8 @@ void c_themida_unpacker::decompress_bin() {
 
     // run decompression loop until the jmp to real EP
     m_emulator_ctx->run(m_real_entry_address, m_memory_manager->get_image_base() + last_insn.m_rva, nullptr,
-        [&, image_base, image_end](uc_engine*, const uc_mem_type type, const uint64_t address, int, int64_t) -> void {
-            if (type != UC_MEM_WRITE || address < image_base || address >= image_end) {
+        [&, image_base, image_end](x86rc_engine*, const int32_t type, const uint64_t address, int, int64_t) -> void {
+            if (type != X86RC_ACCESS_WRITE || address < image_base || address >= image_end) {
                 return;
             }
 
@@ -100,10 +100,10 @@ void c_themida_unpacker::decompress_bin() {
     std::vector<uint8_t> decompressed_dump{};
     decompressed_dump.resize(m_memory_manager->get_image_size());
 
-    const auto last_err = uc_mem_read(m_emulator_ctx->get_uc(), m_memory_manager->get_image_base(),
+    const auto last_err = x86rc_mem_read(m_emulator_ctx->get_uc(), m_memory_manager->get_image_base(),
         decompressed_dump.data(), decompressed_dump.size());
 
-    if (last_err != UC_ERR_OK) {
+    if (last_err != X86RC_OK) {
         throw std::runtime_error("decompress bin: failed to read emulator memory: " + std::to_string(last_err));
     }
 
@@ -133,7 +133,7 @@ void c_themida_unpacker::startup() {
 
     // add return address so we know where execution ends
     const auto is_x86 = m_emulator_ctx->get_arch() == e_architecture::k_x86;
-    const auto sp_reg = is_x86 ? UC_X86_REG_ESP : UC_X86_REG_RSP;
+    const auto sp_reg = is_x86 ? X86RC_REG_ESP : X86RC_REG_RSP;
     const auto original_sp = m_emulator_ctx->get_x86_reg_value(sp_reg);
     const auto return_address = m_emulator_ctx->allocate_storage(0x1000, "startup_return");
 
@@ -192,14 +192,14 @@ void c_themida_unpacker::startup() {
             continue;
         }
 
-        uc_mem_protect(m_emulator_ctx->get_uc(), section_base, page_up(section.virtual_size, 0x1000),
-            UC_PROT_READ | UC_PROT_WRITE);
+        x86rc_mem_protect(m_emulator_ctx->get_uc(), section_base, page_up(section.virtual_size, 0x1000),
+            X86RC_PERMISSION_READ | X86RC_PERMISSION_WRITE);
     }
 
-    m_emulator_ctx->add_mem_hook(UC_HOOK_MEM_FETCH_PROT,
-        [this](uc_engine*, uc_mem_type, const uint64_t address, int, int64_t) {
+    m_emulator_ctx->add_mem_hook(X86RC_MEM_INVALID,
+        [this](x86rc_engine*, const int32_t type, const uint64_t address, int, int64_t) {
             //
-            if (m_emulator_ctx->get_hook(address)) {
+            if (type != X86RC_ACCESS_FETCH_PROTECTED || m_emulator_ctx->get_hook(address)) {
                 return;
             }
 
@@ -282,7 +282,7 @@ void c_themida_unpacker::startup() {
         }
 
         // restore prologue
-        uc_mem_write(m_emulator_ctx->get_uc(), trampoline.m_vm_enter_address, trampoline.m_prologue.data(),
+        x86rc_mem_write(m_emulator_ctx->get_uc(), trampoline.m_vm_enter_address, trampoline.m_prologue.data(),
             trampoline.m_prologue.size());
 
         m_memory_manager->write_memory(trampoline.m_vm_enter_address, trampoline.m_prologue);
@@ -383,7 +383,7 @@ void c_themida_unpacker::on_region_save(const uint64_t address, const uint32_t s
 
     // save final version of region
     std::vector<uint8_t> region_dump(size, 0);
-    uc_mem_read(m_emulator_ctx->get_uc(), address, region_dump.data(), region_dump.size());
+    x86rc_mem_read(m_emulator_ctx->get_uc(), address, region_dump.data(), region_dump.size());
 
     m_memory_manager->write_memory(address, region_dump);
 
@@ -399,18 +399,18 @@ void c_themida_unpacker::on_region_save(const uint64_t address, const uint32_t s
             trampoline.m_prologue = std::vector<uint8_t>(4, 0);
 
             // save original bytes
-            uc_mem_read(m_emulator_ctx->get_uc(), trampoline.m_vm_enter_address, trampoline.m_prologue.data(),
+            x86rc_mem_read(m_emulator_ctx->get_uc(), trampoline.m_vm_enter_address, trampoline.m_prologue.data(),
                         trampoline.m_prologue.size());
 
             // patch first 4 bytes making them sequence of INT3s to trigger the hook
-            uc_mem_write(m_emulator_ctx->get_uc(), trampoline.m_vm_enter_address, bp_prologue.data(), bp_prologue.size());
+            x86rc_mem_write(m_emulator_ctx->get_uc(), trampoline.m_vm_enter_address, bp_prologue.data(), bp_prologue.size());
 
             m_emulator_ctx->add_hook(trampoline.m_vm_enter_address, "potential_entry", hooks::vm_enter);
         }
 
         // apply NX protection so when emulator reaches OEP, it'd immediately throw
-        uc_mem_protect(m_emulator_ctx->get_uc(), address, page_up(size, 0x1000),
-            UC_PROT_READ | UC_PROT_WRITE);
+        x86rc_mem_protect(m_emulator_ctx->get_uc(), address, page_up(size, 0x1000),
+            X86RC_PERMISSION_READ | X86RC_PERMISSION_WRITE);
     }
 
     std::cout << "[unthemidator][runtime] saved unpacked region (section): 0x" << std::hex << address <<
@@ -434,7 +434,7 @@ void c_themida_unpacker::on_region_made_writable(const uint64_t address, const u
     const auto ptr_size = m_pe_image->get_ptr_size();
     const auto region_size = m_local_regions.at(address);
 
-    m_emulator_ctx->add_mem_hook(UC_HOOK_MEM_WRITE, [this, address, region_size, ptr_size](uc_engine* uc, const uc_mem_type,
+    m_emulator_ctx->add_mem_hook(X86RC_MEM_WRITE, [this, address, region_size, ptr_size](x86rc_engine* uc, const int32_t,
         const uint64_t addr, const int sz, const int64_t value) {
         //
         if (sz != ptr_size || addr < address || addr - address >= region_size || ptr_size > region_size - (addr - address)) {
@@ -446,7 +446,7 @@ void c_themida_unpacker::on_region_made_writable(const uint64_t address, const u
         }
 
         uint64_t orig_value = 0;
-        uc_mem_read(uc, addr, &orig_value, ptr_size);
+        x86rc_mem_read(uc, addr, &orig_value, ptr_size);
 
         if (orig_value) {
             m_updated_pointers.emplace(addr, orig_value);
@@ -481,7 +481,7 @@ void c_themida_unpacker::initialize_runtime_regions() {
     // bypass loader anti-dump by manually fixing some pointers
     if (m_loader_region.has_value()) {
         std::vector<uint8_t> loader(m_loader_region->second - m_loader_region->first, 0);
-        uc_mem_read(m_emulator_ctx->get_uc(), m_loader_region->first, loader.data(), loader.size());
+        x86rc_mem_read(m_emulator_ctx->get_uc(), m_loader_region->first, loader.data(), loader.size());
 
         const auto &mapped = m_memory_manager->get_mapped_image();
         const auto og_loader = mapped.data() + m_loader_region->first - m_memory_manager->get_image_base();
@@ -526,7 +526,7 @@ void c_themida_unpacker::initialize_runtime_regions() {
 
         std::vector<uint8_t> region_dump(region_size, 0);
 
-        if (uc_mem_read(m_emulator_ctx->get_uc(), region_address, region_dump.data(), region_dump.size()) != UC_ERR_OK) {
+        if (x86rc_mem_read(m_emulator_ctx->get_uc(), region_address, region_dump.data(), region_dump.size()) != X86RC_OK) {
             throw std::runtime_error("failed to read local region");
         }
 

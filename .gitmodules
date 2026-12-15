@@ -1,6 +1,6 @@
-[submodule "dependencies/unicorn"]
-	path = dependencies/unicorn
-	url = https://github.com/unicorn-engine/unicorn.git
 [submodule "dependencies/zydis"]
 	path = dependencies/zydis
 	url = https://github.com/zyantific/zydis.git
+[submodule "dependencies/x86rc-emu"]
+	path = dependencies/x86rc-emu
+	url = https://github.com/x86rc/x86rc-emu
