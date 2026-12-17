@@ -42,21 +42,13 @@ add_subdirectory(src)
 add_subdirectory(dependencies/zydis)
 add_subdirectory(dependencies/unicorn)
 
-target_include_directories(unthemidator PUBLIC
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        $<INSTALL_INTERFACE:include>
-)
-
 target_link_libraries(unthemidator PRIVATE
         Zydis
         unicorn
         project_warnings
 )
 
-target_compile_features(unthemidator PRIVATE cxx_std_20)
-
 set_target_properties(unthemidator PROPERTIES
-        CXX_EXTENSIONS OFF
         POSITION_INDEPENDENT_CODE ON
 )
 
