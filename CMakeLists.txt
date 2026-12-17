@@ -36,45 +36,11 @@ set(ZYDIS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(UNICORN_ARCH "x86" CACHE STRING "Enabled unicorn architectures" FORCE)
 set(UNICORN_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 
+add_executable(unthemidator)
+
+add_subdirectory(src)
 add_subdirectory(dependencies/zydis)
 add_subdirectory(dependencies/unicorn)
-
-add_executable(unthemidator
-        src/main.cpp
-        src/helpers/common.hpp
-        src/pe/pe_structs.hpp
-        src/pe/c_pe_image.cpp
-        src/pe/c_pe_image.hpp
-        src/memory/c_memory.cpp
-        src/memory/c_memory.hpp
-        src/memory/c_memory_manager.cpp
-        src/memory/c_memory_manager.hpp
-        src/emulator/c_emulator_ctx.cpp
-        src/emulator/c_emulator_ctx.hpp
-        src/emulator/c_emulator.cpp
-        src/emulator/c_emulator.hpp
-        src/emulator/windows.hpp
-        src/unpacker/c_themida_unpacker.cpp
-        src/unpacker/c_themida_unpacker.hpp
-        src/unpacker/c_loader_generator.cpp
-        src/unpacker/c_loader_generator.hpp
-        src/disassembler/c_intel_function.hpp
-        src/disassembler/c_intel_disassembler.cpp
-        src/disassembler/c_intel_disassembler.hpp
-        src/unpacker/s_themida_instruction.hpp
-        src/unpacker/themida_structs.hpp
-        src/unpacker/c_themida_unpacker_emu.cpp
-        src/emulator/wl_hooks.cpp
-        src/emulator/hooks.cpp
-        src/emulator/hooks.hpp
-        src/pe/pe_utils.cpp
-        src/pe/pe_utils.hpp
-        src/disassembler/c_intel_function.cpp
-        src/pe/c_pe_builder.cpp
-        src/pe/c_pe_builder.hpp
-        src/emulator/c_imports.cpp
-        src/emulator/c_imports.hpp
-)
 
 target_include_directories(unthemidator PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
