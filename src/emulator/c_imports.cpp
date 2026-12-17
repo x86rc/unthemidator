@@ -90,6 +90,11 @@ uint64_t c_imports::load_module(std::string module_name) {
     if (pe_image) {
         exports.reserve(pe_image->get_exports().size());
         for (const auto &pe_export : pe_image->get_exports()) {
+            // EAT slots with a zero RVA are unused ordinals, not exports
+            if (!pe_export.m_address) {
+                continue;
+            }
+
             exports.push_back(s_dummy_export{
                 .m_name = pe_export.m_name,
                 .m_module = module_name,
@@ -144,8 +149,11 @@ uint64_t c_imports::load_module(std::string module_name) {
     for (auto &pe_export : exports) {
         pe_export.m_entry_address += image_base;
 
-        module_exports.emplace(pe_export.m_name, pe_export);
-        m_exports_by_va.emplace(pe_export.m_entry_address, std::make_pair(module_name, pe_export.m_name));
+        // ordinal-only exports have no name, so key them by ordinal; otherwise they all collide on ""
+        const auto export_name = pe_export.m_name.empty() ? std::to_string(pe_export.m_ordinal) : pe_export.m_name;
+
+        module_exports.emplace(export_name, pe_export);
+        m_exports_by_va.emplace(pe_export.m_entry_address, std::make_pair(module_name, export_name));
 
         /*
         if (module_name.find("ucrt") != std::string::npos || module_name.find("api-") != std::string::npos ||
