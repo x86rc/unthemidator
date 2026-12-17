@@ -1,3 +1,4 @@
+#include <cstring>
 #include <array>
 #include <fstream>
 #include <sstream>

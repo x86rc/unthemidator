@@ -1,3 +1,4 @@
+#include <cstring>
 #include "c_pe_builder.hpp"
 
 #include <algorithm>

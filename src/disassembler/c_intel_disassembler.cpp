@@ -1,3 +1,4 @@
+#include <cstring>
 #include "c_intel_disassembler.hpp"
 
 #include <algorithm>

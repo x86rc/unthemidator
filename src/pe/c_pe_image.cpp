@@ -1,5 +1,6 @@
 #include "c_pe_image.hpp"
 
+#include <cstring>
 #include <algorithm>
 #include <stdexcept>
 

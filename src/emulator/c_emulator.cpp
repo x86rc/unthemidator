@@ -1,3 +1,4 @@
+#include <cstring>
 #include "c_emulator.hpp"
 
 #include "../memory/c_memory_manager.hpp"
