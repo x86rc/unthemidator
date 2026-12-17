@@ -1,5 +1,6 @@
 #include "pe_utils.hpp"
 
+#include <cstring>
 #include <algorithm>
 #include <ranges>
 #include <stdexcept>

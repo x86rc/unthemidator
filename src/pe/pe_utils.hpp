@@ -1,6 +1,7 @@
 #ifndef UNTHEMIDATOR_PE_UTILS_HPP
 #define UNTHEMIDATOR_PE_UTILS_HPP
 
+#include <cstdint>
 #include <string>
 #include <vector>
 

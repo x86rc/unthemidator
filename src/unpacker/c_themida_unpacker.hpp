@@ -1,6 +1,7 @@
 #ifndef UNTHEMIDATOR_C_THEMIDA_UNPACKER_HPP
 #define UNTHEMIDATOR_C_THEMIDA_UNPACKER_HPP
 
+#include <atomic>
 #include <deque>
 #include <map>
 

@@ -1,3 +1,4 @@
+#include <cstring>
 #include "c_memory_manager.hpp"
 
 #include <stdexcept>

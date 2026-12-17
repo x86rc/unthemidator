@@ -1,3 +1,4 @@
+#include <cstring>
 #include "hooks.hpp"
 
 #include <string>

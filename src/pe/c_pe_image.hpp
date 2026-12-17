@@ -4,6 +4,7 @@
 #include <span>
 #include <vector>
 #include <string>
+#include <cstdint>
 #include <unordered_map>
 
 class c_pe_image {
