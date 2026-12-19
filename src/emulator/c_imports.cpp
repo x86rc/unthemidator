@@ -117,14 +117,14 @@ uint64_t c_imports::load_module(std::string module_name) {
         case e_architecture::k_x86: {
             const auto new_base = static_cast<uint32_t>(image_base);
 
-            uc_mem_write(m_emulator_ctx->get_uc(), optional_header +
+            x86rc_mem_write(m_emulator_ctx->get_uc(), optional_header +
                 offsetof(unthemidator::pe::s_optional_header_32, image_base), &new_base, sizeof(new_base));
 
             break;
         }
 
         case e_architecture::k_amd64: {
-            uc_mem_write(m_emulator_ctx->get_uc(), optional_header +
+            x86rc_mem_write(m_emulator_ctx->get_uc(), optional_header +
                 offsetof(unthemidator::pe::s_optional_header_64, image_base), &image_base, sizeof(image_base));
 
             break;

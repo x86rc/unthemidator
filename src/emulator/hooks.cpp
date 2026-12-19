@@ -16,7 +16,7 @@ namespace {
     bool read_conversion_input(c_emulator_ctx *ctx, uint64_t address, const int count, std::vector<T> &input) {
         if (count != -1) {
             input.resize(static_cast<size_t>(count));
-            return uc_mem_read(ctx->get_uc(), address, input.data(), input.size() * sizeof(T)) == UC_ERR_OK;
+            return x86rc_mem_read(ctx->get_uc(), address, input.data(), input.size() * sizeof(T)) == X86RC_OK;
         }
 
         while (true) {
@@ -77,7 +77,7 @@ namespace {
         const auto base = ctx->allocate_storage(size, "local_file");
 
         if (const auto copy_size = std::min<uint64_t>(size, remaining);
-            uc_mem_write(ctx->get_uc(), base, file.data() + offset, copy_size) != UC_ERR_OK) {
+            x86rc_mem_write(ctx->get_uc(), base, file.data() + offset, copy_size) != X86RC_OK) {
             //
             ctx->free_storage(base);
 
@@ -177,8 +177,8 @@ namespace {
         }
 
         if (new_prot != k_protection_marker) {
-            if (uc_mem_write(ctx->get_uc(), old_prot_ptr,
-                             &k_protection_marker, sizeof(k_protection_marker)) != UC_ERR_OK) {
+            if (x86rc_mem_write(ctx->get_uc(), old_prot_ptr,
+                             &k_protection_marker, sizeof(k_protection_marker)) != X86RC_OK) {
                 //
                 throw std::runtime_error("failed to write old memory protection");
             }
@@ -199,7 +199,7 @@ void hooks::get_module_handle(const c_emulator_ctx *ctx) {
     }
 
     char buffer[64]{};
-    uc_mem_read(ctx->get_uc(), name_ptr, buffer, sizeof(buffer));
+    x86rc_mem_read(ctx->get_uc(), name_ptr, buffer, sizeof(buffer));
 
     const auto module_name = std::string(buffer);
 
@@ -242,7 +242,7 @@ void hooks::get_proc_address(const c_emulator_ctx *ctx) {
     } else {
         char buffer[64]{};
 
-        if (uc_mem_read(ctx->get_uc(), name_ptr, buffer, sizeof(buffer) - 1) == UC_ERR_OK) {
+        if (x86rc_mem_read(ctx->get_uc(), name_ptr, buffer, sizeof(buffer) - 1) == X86RC_OK) {
             function_name = buffer;
             address = ctx->get_imports()->resolve_import(module_handle, function_name);
         }
@@ -346,7 +346,7 @@ void hooks::get_command_line_a(c_emulator_ctx *ctx) {
     const auto str_location = ctx->allocate_storage(0x100);
 
     const std::string command_line = R"("C:\bebra.exe")";
-    uc_mem_write(ctx->get_uc(), str_location, command_line.data(), command_line.length());
+    x86rc_mem_write(ctx->get_uc(), str_location, command_line.data(), command_line.length());
 
     ctx->set_result(str_location);
 }
@@ -355,7 +355,7 @@ void hooks::get_command_line_w(c_emulator_ctx *ctx) {
     const auto str_location = ctx->allocate_storage(0x100);
 
     constexpr char16_t command_line[] = uR"("C:\bebra.exe")";
-    uc_mem_write(ctx->get_uc(), str_location, command_line, sizeof(command_line));
+    x86rc_mem_write(ctx->get_uc(), str_location, command_line, sizeof(command_line));
 
     ctx->set_result(str_location);
 }
@@ -462,8 +462,8 @@ void hooks::map_view_of_file(c_emulator_ctx *ctx) {
         return;
     }
 
-    if (uc_mem_protect(ctx->get_uc(), base, size, UC_PROT_READ | (access & 3 ? UC_PROT_WRITE : 0) |
-        (access & 0x20 ? UC_PROT_EXEC : 0)) != UC_ERR_OK) {
+    if (x86rc_mem_protect(ctx->get_uc(), base, size, X86RC_PERMISSION_READ | (access & 3 ? X86RC_PERMISSION_WRITE : 0) |
+        (access & 0x20 ? X86RC_PERMISSION_EXEC : 0)) != X86RC_OK) {
         //
         ctx->free_storage(base);
         write_last_error(ctx, 998);
@@ -565,14 +565,14 @@ void hooks::message_box_ex_w(const c_emulator_ctx *ctx) {
 
     char16_t title_buffer[256]{}, text_buffer[512]{};
 
-    if (title_ptr && uc_mem_read(ctx->get_uc(), title_ptr, title_buffer,
-        sizeof(title_buffer) - sizeof(char16_t)) != UC_ERR_OK) {
+    if (title_ptr && x86rc_mem_read(ctx->get_uc(), title_ptr, title_buffer,
+        sizeof(title_buffer) - sizeof(char16_t)) != X86RC_OK) {
         //
         throw std::runtime_error("MessageBoxExW: failed to read title");
     }
 
-    if (text_ptr && uc_mem_read(ctx->get_uc(), text_ptr, text_buffer,
-        sizeof(text_buffer) - sizeof(char16_t)) != UC_ERR_OK) {
+    if (text_ptr && x86rc_mem_read(ctx->get_uc(), text_ptr, text_buffer,
+        sizeof(text_buffer) - sizeof(char16_t)) != X86RC_OK) {
         //
         throw std::runtime_error("MessageBoxExW: failed to read text");
     }
@@ -596,14 +596,14 @@ void hooks::message_box_ex_a(const c_emulator_ctx *ctx) {
 
     char title_buffer[256]{}, text_buffer[512]{};
 
-    if (title_ptr && uc_mem_read(ctx->get_uc(), title_ptr, title_buffer,
-        sizeof(title_buffer) - sizeof(char16_t)) != UC_ERR_OK) {
+    if (title_ptr && x86rc_mem_read(ctx->get_uc(), title_ptr, title_buffer,
+        sizeof(title_buffer) - sizeof(char16_t)) != X86RC_OK) {
         //
         throw std::runtime_error("MessageBoxExA: failed to read title");
     }
 
-    if (text_ptr && uc_mem_read(ctx->get_uc(), text_ptr, text_buffer,
-        sizeof(text_buffer) - sizeof(char16_t)) != UC_ERR_OK) {
+    if (text_ptr && x86rc_mem_read(ctx->get_uc(), text_ptr, text_buffer,
+        sizeof(text_buffer) - sizeof(char16_t)) != X86RC_OK) {
         //
         throw std::runtime_error("MessageBoxExA: failed to read text");
     }
@@ -709,8 +709,8 @@ void hooks::nt_query_system_information(const c_emulator_ctx *ctx) {
             constexpr uint32_t required_length = sizeof(info);
 
             if (return_length_buffer) {
-                if (uc_mem_write(ctx->get_uc(), return_length_buffer, &required_length,
-                    sizeof(required_length)) != UC_ERR_OK) {
+                if (x86rc_mem_write(ctx->get_uc(), return_length_buffer, &required_length,
+                    sizeof(required_length)) != X86RC_OK) {
                     //
                     nt_status = 0xC0000005; // STATUS_ACCESS_VIOLATION
                 }
@@ -720,7 +720,7 @@ void hooks::nt_query_system_information(const c_emulator_ctx *ctx) {
                 nt_status = 0xC0000004; // STATUS_INFO_LENGTH_MISMATCH
             }
 
-            if (uc_mem_write(ctx->get_uc(), sys_info_buffer, &info, sizeof(info)) != UC_ERR_OK) {
+            if (x86rc_mem_write(ctx->get_uc(), sys_info_buffer, &info, sizeof(info)) != X86RC_OK) {
                 nt_status = 0xC0000005; // STATUS_ACCESS_VIOLATION
             }
         };
@@ -750,8 +750,8 @@ void hooks::nt_protect_virtual_memory(const c_emulator_ctx *ctx) {
     uint64_t size = 0;
     const auto old_prot_ptr = ctx->get_arg(4);
 
-    if (uc_mem_read(uc, base_address_ptr, &address, ptr_size) != UC_ERR_OK ||
-        uc_mem_read(uc, region_size_ptr, &size, ptr_size) != UC_ERR_OK) {
+    if (x86rc_mem_read(uc, base_address_ptr, &address, ptr_size) != X86RC_OK ||
+        x86rc_mem_read(uc, region_size_ptr, &size, ptr_size) != X86RC_OK) {
         //
         ctx->set_result(0xC0000005);
         return;

@@ -1,7 +1,7 @@
 #ifndef UNTHEMIDATOR_EMULATOR_CTX_HPP
 #define UNTHEMIDATOR_EMULATOR_CTX_HPP
 
-#include <unicorn/unicorn.h>
+#include <x86rc_emu.h>
 #include <functional>
 #include <optional>
 #include <unordered_set>
@@ -11,8 +11,8 @@
 #include "../memory/c_memory.hpp"
 #include "c_imports.hpp"
 
-using code_callback_t = void(uc_engine *uc, uint64_t address, uint32_t size);
-using mem_callback_t = void(uc_engine *uc, uc_mem_type type, uint64_t address, int size, int64_t value);
+using code_callback_t = void(x86rc_engine *uc, uint64_t address, uint32_t size);
+using mem_callback_t = void(x86rc_engine *uc, int32_t type, uint64_t address, int size, int64_t value);
 
 class c_emulator;
 class c_emulator_ctx;
@@ -29,11 +29,11 @@ struct s_hooked_function {
 
 class c_emulator_ctx {
 public:
-    explicit c_emulator_ctx(c_emulator* emulator, uc_engine* uc, const std::shared_ptr<c_memory_manager>& memory_manager);
+    explicit c_emulator_ctx(c_emulator* emulator, x86rc_engine* uc, const std::shared_ptr<c_memory_manager>& memory_manager);
     ~c_emulator_ctx();
 
     [[nodiscard]] e_architecture get_arch() const;
-    [[nodiscard]] uc_engine* get_uc() const;
+    [[nodiscard]] x86rc_engine* get_uc() const;
 
     [[nodiscard]] std::shared_ptr<c_memory> get_memory() const;
     [[nodiscard]] std::shared_ptr<c_imports> get_imports() const;
@@ -59,8 +59,8 @@ public:
     void set_themida_unpacker(c_themida_unpacker* unpacker);
     [[nodiscard]] c_themida_unpacker* get_themida_unpacker() const;
 
-    [[nodiscard]] uint64_t get_x86_reg_value(uc_x86_reg reg) const;
-    void set_x86_reg_value(uc_x86_reg reg, uint64_t value) const;
+    [[nodiscard]] uint64_t get_x86_reg_value(uint32_t reg) const;
+    void set_x86_reg_value(uint32_t reg, uint64_t value) const;
 
     [[nodiscard]] uint64_t get_arg(uint32_t index) const;
     void set_arg(uint32_t index, uint64_t value);
@@ -69,7 +69,7 @@ public:
     void add_hook(uint64_t address, const std::string &name, const std::function<void(c_emulator_ctx*)> &hook, uint32_t arg_count = 0);
     void remove_hook(uint64_t address);
 
-    void add_mem_hook(uc_hook_type hook_type, std::function<mem_callback_t> callback, uint64_t start_address, uint64_t end_address);
+    void add_mem_hook(uint32_t kind, std::function<mem_callback_t> callback, uint64_t start_address, uint64_t end_address);
     void remove_mem_hook(uint64_t address);
 
     struct s_process_snapshot {
@@ -95,9 +95,10 @@ public:
 
         T value{};
         if (c_memory::overlaps_shared_data(address, sizeof(T))) {
-            (void)get_memory()->get_shared_data();
+            const auto& shared_data = get_memory()->get_shared_data();
+            x86rc_mem_write(m_uc, c_memory::k_shared_data_base, &shared_data, sizeof(shared_data));
         }
-        if (uc_mem_read(m_uc, address, &value, sizeof(T)) != UC_ERR_OK) {
+        if (x86rc_mem_read(m_uc, address, &value, sizeof(T)) != X86RC_OK) {
             return std::nullopt;
         }
 
@@ -112,7 +113,7 @@ public:
             return false;
         }
 
-        if (uc_mem_write(m_uc, address, &value, sizeof(T)) != UC_ERR_OK) {
+        if (x86rc_mem_write(m_uc, address, &value, sizeof(T)) != X86RC_OK) {
             return false;
         }
 
@@ -160,19 +161,19 @@ private:
 
     std::map<uint64_t, s_virtual_allocation> m_virtual_allocations{};
 
-    static bool fetch_prot_callback(uc_engine *uc, uc_mem_type type, uint64_t address, int size, int64_t value, c_emulator_ctx* ctx);
-    [[nodiscard]] uc_err emulate(uint64_t start, uint64_t end, size_t count);
+    static bool invalid_callback(x86rc_engine *uc, int32_t type, uint64_t address, size_t size, int64_t value, void* user);
+    [[nodiscard]] uint32_t emulate(uint64_t start, uint64_t end, size_t count);
 
     std::optional<uint64_t> m_hook_resume;
     bool m_stop_requested = false;
     bool m_stop_on_import = false;
     size_t m_emulation_depth = 0;
 
-    uc_engine *m_uc;
+    x86rc_engine *m_uc;
     c_emulator *m_emulator;
 
-    uc_hook m_int_trace{}, m_cpuid_trace{}, m_fetch_trace{}, m_prot_trace{}, m_syscall_trace{};
-    uc_hook m_shared_data_trace{};
+    size_t m_int_trace{}, m_cpuid_trace{}, m_invalid_trace{}, m_syscall_trace{};
+    size_t m_shared_data_trace{};
 
     std::shared_ptr<c_memory_manager> m_memory_manager;
     std::shared_ptr<c_imports> m_imports;
@@ -195,7 +196,7 @@ private:
     c_themida_unpacker *m_themida_unpacker = nullptr;
 
     struct s_mem_hook {
-        uc_hook m_trace{};
+        size_t m_trace{};
         std::function<mem_callback_t> m_hook = nullptr;
     };
 

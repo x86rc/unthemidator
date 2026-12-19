@@ -430,7 +430,7 @@ int main(int argc, char *argv[]) {
                 const auto iat_entry_va = iat_entry_orig_va - pe_image->get_image_base() + memory_manager->get_image_base();
 
                 memory_manager->write_memory(iat_entry_va, iat_entry);
-                uc_mem_write(emulator_ctx->get_uc(), iat_entry_va, iat_entry.data(), iat_entry.size());
+                x86rc_mem_write(emulator_ctx->get_uc(), iat_entry_va, iat_entry.data(), iat_entry.size());
             }
         }
     } catch (std::runtime_error &e) {

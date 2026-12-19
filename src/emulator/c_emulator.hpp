@@ -19,10 +19,10 @@ public:
 
     uint32_t get_instr_length(uint64_t address);
 private:
-    [[nodiscard]] uc_engine* create_uc_engine() const;
+    [[nodiscard]] x86rc_engine* create_x86rc_engine() const;
 
-    void setup_windows_env(uc_engine* uc) const;
-    void setup_windows_kernel_env(uc_engine* uc) const;
+    void setup_windows_env(x86rc_engine* uc) const;
+    void setup_windows_kernel_env(x86rc_engine* uc) const;
 
     const e_platform m_platform;
     const e_architecture m_architecture;
