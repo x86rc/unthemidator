@@ -732,6 +732,13 @@ uint64_t c_emulator_ctx::map_dummy_module(const std::vector<uint8_t> &image, con
     return image_base;
 }
 
+void c_emulator_ctx::require_clr_support() {
+    if (m_emulator->get_backend() != e_emulator_backend::k_unicorn) {
+        stop(get_pc());
+        throw std::runtime_error(".NET unpacking is only supported with the unicorn emulator backend");
+    }
+}
+
 void c_emulator_ctx::stop(const uint64_t address) {
     m_stop_requested = true;
     m_hook_resume.reset();

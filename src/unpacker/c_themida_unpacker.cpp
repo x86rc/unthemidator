@@ -246,8 +246,8 @@ void c_themida_unpacker::startup() {
             m_emulator_ctx->run(pc, return_address);
         }
     } catch (std::runtime_error &) {
-        // throw if no OEP candidates were found after unpacking
-        if (m_emulator_ctx->is_stopped() || (m_called_addresses.empty() && m_unpacked_region_count.load() > 0)) {
+        // only tolerate execution failures after an original entry was found
+        if (m_emulator_ctx->is_stopped() || m_called_addresses.empty()) {
             throw;
         }
     }
@@ -466,6 +466,8 @@ void c_themida_unpacker::on_region_made_writable(const uint64_t address, const u
 }
 
 void c_themida_unpacker::on_clr_entry() {
+    m_emulator_ctx->require_clr_support();
+
     m_is_dotnet = true;
     m_loader.reset();
 

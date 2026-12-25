@@ -89,7 +89,11 @@ std::vector<uint8_t> pe_utils::create_dummy_dll(const e_architecture architectur
 
     const auto function_count = exports.empty() ? 0 : max_ordinal - ordinal_base + 1;
     const auto named_count = static_cast<uint32_t>(used_names.size());
-    const auto text_size = std::max<uint32_t>(1, checked_u32(exports.size()));
+
+    // leave room for loader detours without overwriting adjacent exports
+    constexpr uint32_t k_export_stub_size = 16;
+
+    const auto text_size = std::max<uint32_t>(1, checked_u32(exports.size() * k_export_stub_size));
     const auto edata_rva = align_up(static_cast<uint64_t>(k_text_rva) + text_size, k_section_alignment);
 
     // layout the export directory and tables before allocating the image
@@ -230,7 +234,7 @@ std::vector<uint8_t> pe_utils::create_dummy_dll(const e_architecture architectur
     write_at(image, sections_offset + sizeof(s_section_header), edata_section);
 
     for (std::size_t i = 0; i < exports.size(); ++i) {
-        const auto offset = static_cast<uint32_t>(k_text_rva + i);
+        const auto offset = static_cast<uint32_t>(k_text_rva + i * k_export_stub_size);
 
         image[offset] = 0xCC;
 

@@ -16,6 +16,7 @@ public:
 
     [[nodiscard]] std::shared_ptr<c_emulator_ctx> create_context();
     [[nodiscard]] e_architecture get_arch() const;
+    [[nodiscard]] e_emulator_backend get_backend() const { return m_backend; }
 
     uint32_t get_instr_length(uint64_t address);
 private:

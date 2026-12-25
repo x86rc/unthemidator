@@ -130,9 +130,11 @@ public:
     void return_from_call(uint32_t arg_count);
 
     [[nodiscard]] bool is_stopped() const { return m_stop_requested; }
+    [[nodiscard]] bool is_emulating() const { return m_emulation_depth > 0; }
     [[nodiscard]] bool stops_on_import() const { return m_stop_on_import; }
 
     void set_stop_on_import(const bool enabled) { m_stop_on_import = enabled; }
+    void require_clr_support();
 
     void run(uint64_t start, uint64_t end = 0, std::function<code_callback_t> on_code = nullptr,
         std::function<mem_callback_t> on_mem = nullptr);

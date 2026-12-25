@@ -37,6 +37,10 @@ uint64_t c_imports::load_module(std::string module_name) {
         return std::tolower(c);
     });
 
+    if (module_name == "mscoree.dll" && m_emulator_ctx->is_emulating()) {
+        m_emulator_ctx->require_clr_support();
+    }
+
     if (const auto module = m_module_addresses.find(module_name); module != m_module_addresses.end()) {
         return module->second;
     }
