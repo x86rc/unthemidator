@@ -245,8 +245,8 @@ void c_themida_unpacker::startup() {
             m_emulator_ctx->run(pc, return_address);
         }
     } catch (std::runtime_error &) {
-        // only throw if there are no OEP candidates
-        if (m_called_addresses.empty() && m_unpacked_region_count.load() > 0) {
+        // throw if no OEP candidates were found after unpacking
+        if (m_emulator_ctx->is_stopped() || (m_called_addresses.empty() && m_unpacked_region_count.load() > 0)) {
             throw;
         }
     }
@@ -291,8 +291,12 @@ void c_themida_unpacker::startup() {
         m_emulator_ctx->remove_hook(trampoline.m_vm_enter_address);
     }
 
-    // recover imports (IAT) pointers
-    if (!m_options.m_skip_imports) {
+    if (m_is_dotnet) {
+        m_vm_trampolines.clear();
+    }
+
+    // recover imports in native binaries
+    if (!m_options.m_skip_imports && !m_is_dotnet) {
         m_emulator_ctx->set_stop_on_import(true);
 
         for (const auto addr: m_updated_pointers | std::views::keys) {
@@ -324,6 +328,10 @@ void c_themida_unpacker::startup() {
 }
 
 void c_themida_unpacker::decompress_vms() {
+    if (m_is_dotnet) {
+        return;
+    }
+
     const auto start = std::chrono::high_resolution_clock::now();
 
     std::cout << "[unthemidator][vm decompressor] decompressing virtual machines..." << std::endl;
@@ -388,7 +396,7 @@ void c_themida_unpacker::on_region_save(const uint64_t address, const uint32_t s
     m_memory_manager->write_memory(address, region_dump);
 
     // if region is executable, find all potential jumps to VM
-    if (m_pe_image->is_rva_in_executable_section(address - m_memory_manager->get_image_base())) {
+    if (!m_is_dotnet && m_pe_image->is_rva_in_executable_section(address - m_memory_manager->get_image_base())) {
         if (m_vm_trampolines.empty()) {
             find_vm_trampolines(address, region_dump, false);
         }
@@ -457,6 +465,86 @@ void c_themida_unpacker::on_region_made_writable(const uint64_t address, const u
     }, address, address + region_size - 1);
 }
 
+void c_themida_unpacker::on_clr_entry() {
+    m_is_dotnet = true;
+    m_loader.reset();
+
+    const auto target = m_emulator_ctx->get_pc();
+    m_emulator_ctx->stop(target);
+
+    // Themida restores the native entry RVA before handing control to the CLR
+    const auto image_base = m_memory_manager->get_image_base();
+    const auto dos = m_emulator_ctx->read<unthemidator::pe::s_dos_header>(image_base).value();
+
+    const auto entry_rva = m_emulator_ctx->read<uint32_t>(image_base + dos.e_lfanew + sizeof(uint32_t) +
+        sizeof(unthemidator::pe::s_coff_header) +
+        offsetof(unthemidator::pe::s_optional_header_32, address_of_entry_point)).value();
+
+    if (!m_pe_image->is_rva_in_executable_section(entry_rva) ||
+        entry_rva == m_pe_image->get_entry_rva() || image_base + entry_rva == m_real_entry_address) {
+        //
+        throw std::runtime_error("CLR: native OEP was not restored");
+    }
+
+    // preserve the restored PE headers rather than the packed loader headers
+    std::vector<uint8_t> headers(m_pe_image->get_size_of_headers());
+
+    if (uc_mem_read(m_emulator_ctx->get_uc(), image_base, headers.data(), headers.size()) != UC_ERR_OK) {
+        throw std::runtime_error("CLR handoff: failed to read restored headers");
+    }
+
+    m_memory_manager->write_memory(image_base, headers);
+    on_original_pe_callback(image_base + entry_rva);
+
+    const auto directories_offset = m_pe_image->is_x64() ? offsetof(unthemidator::pe::s_optional_header_64, data_directory) :
+        offsetof(unthemidator::pe::s_optional_header_32, data_directory);
+
+    const auto [virtual_address, size] = m_emulator_ctx->read<unthemidator::pe::s_data_directory>(
+        image_base + dos.e_lfanew + sizeof(uint32_t) + sizeof(unthemidator::pe::s_coff_header) + directories_offset +
+        unthemidator::pe::k_directory_entry_com_descriptor * sizeof(unthemidator::pe::s_data_directory)).value();
+
+    const auto metadata = m_emulator_ctx->read<unthemidator::pe::s_data_directory>(
+        image_base + virtual_address + 8);
+    std::string version;
+
+    if (metadata && metadata->size >= 16 && m_emulator_ctx->read<uint32_t>(image_base + metadata->virtual_address) == 0x424A5342) {
+        if (const auto length = m_emulator_ctx->read<uint32_t>(image_base + metadata->virtual_address + 12).value_or(0);
+            length && length <= 256 && length <= metadata->size - 16) {
+            //
+            version.resize(length);
+
+            if (uc_mem_read(m_emulator_ctx->get_uc(), image_base + metadata->virtual_address + 16,
+                version.data(), version.size()) != UC_ERR_OK) {
+                //
+                version.clear();
+            }
+
+            version.erase(std::ranges::find(version, '\0'), version.end());
+        }
+    }
+
+    m_net_runtime_version = version;
+
+    if (!m_options.m_skip_imports && m_emulator_ctx->read<uint16_t>(image_base + entry_rva) == 0x25FF) {
+        const auto operand = m_emulator_ctx->read<int32_t>(image_base + entry_rva + 2).value();
+        const auto iat = m_pe_image->is_x64() ? image_base + entry_rva + 6 + operand : static_cast<uint32_t>(operand);
+
+        if (iat < image_base || iat - image_base > m_memory_manager->get_image_size() - m_pe_image->get_ptr_size()) {
+            throw std::runtime_error("CLR: invalid import slot");
+        }
+
+        const auto function = m_emulator_ctx->get_imports()->find_import_by_address(target);
+
+        m_recovered_imports.push_back({
+            .m_iat_rva = static_cast<uint32_t>(iat - image_base),
+            .m_ordinal = function->m_ordinal,
+            .m_is_ordinal = false,
+            .m_module = function->m_module,
+            .m_function = function->m_name,
+        });
+    }
+}
+
 void c_themida_unpacker::on_original_pe_callback(const uint64_t address) {
     auto called_address = address;
 
@@ -479,7 +567,7 @@ void c_themida_unpacker::on_original_pe_callback(const uint64_t address) {
 
 void c_themida_unpacker::initialize_runtime_regions() {
     // bypass loader anti-dump by manually fixing some pointers
-    if (m_loader_region.has_value()) {
+    if (m_loader_region.has_value() && !m_is_dotnet) {
         std::vector<uint8_t> loader(m_loader_region->second - m_loader_region->first, 0);
         uc_mem_read(m_emulator_ctx->get_uc(), m_loader_region->first, loader.data(), loader.size());
 
@@ -512,7 +600,6 @@ void c_themida_unpacker::initialize_runtime_regions() {
                 continue;
             }
 
-            //*reinterpret_cast<uint64_t*>(loader.data() + i) = 0; // todo
             i += m_pe_image->get_ptr_size() - 1;
         }
 
@@ -553,7 +640,7 @@ void c_themida_unpacker::on_thread_create(const uint64_t address, const uint64_t
 
 const std::vector<uint8_t>& c_themida_unpacker::get_loader_shellcode() const {
     if (!m_loader) {
-        static const std::vector<uint8_t> empty{};
+        static constexpr std::vector<uint8_t> empty{};
         return empty;
     }
 

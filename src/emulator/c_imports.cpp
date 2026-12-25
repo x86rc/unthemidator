@@ -137,6 +137,7 @@ uint64_t c_imports::load_module(std::string module_name) {
     m_module_addresses.emplace(module_name, image_base);
     m_modules.emplace(image_base, module_name);
     m_exports_by_name.emplace(module_name, std::unordered_map<std::string, s_dummy_export>{});
+
     auto &module_exports = m_exports_by_name.at(module_name);
     module_exports.reserve(exports.size());
 

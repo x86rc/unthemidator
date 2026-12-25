@@ -52,12 +52,21 @@ void c_themida_unpacker::run_virtual_instruction(const uint64_t address) {
                 }
 
                 uc_emu_stop(uc);
+
                 run_until = image_base + disassembled->m_basic_blocks.at(
                     *disassembled->m_final_block_ids.begin()).m_instructions.rbegin()->m_rva;
             });
 
+        if (m_emulator_ctx->is_stopped()) {
+            return;
+        }
+
         // after catching vm_ctx->is_active update, run emulation until handler end
         m_emulator_ctx->run(m_emulator_ctx->get_pc(), run_until);
+
+        if (m_emulator_ctx->is_stopped()) {
+            return;
+        }
 
         // single step onto the next instruction
         m_emulator_ctx->single_step();
@@ -95,6 +104,10 @@ void c_themida_unpacker::run_virtual_instruction(const uint64_t address) {
         worklist.pop_back();
 
         m_emulator_ctx->run(start_address, decision_point->m_address, nullptr, on_mem);
+
+        if (m_emulator_ctx->is_stopped()) {
+            return;
+        }
 
         // if current decision point is not terminating, single step onto the taken branch and continue
         if (!decision_point->m_terminating) {

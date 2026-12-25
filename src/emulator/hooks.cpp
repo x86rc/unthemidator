@@ -216,7 +216,7 @@ void hooks::get_module_handle(const c_emulator_ctx *ctx) {
 
     if (module_handle) {
         std::cout << "[unthemidator][runtime] loaded module: " << module_name << " (forwarded to unthemidator.dummy) - 0x" <<
-                std::hex << module_handle << std::dec << std::endl;
+            std::hex << module_handle << std::dec << std::endl;
     } else {
         std::cerr << "[unthemidator][runtime] failed to load module " << module_name <<
             ". Place the module in modules/ directory so the imports can be recovered" << std::endl;
@@ -476,7 +476,7 @@ void hooks::map_view_of_file(c_emulator_ctx *ctx) {
 }
 
 void hooks::get_file_attributes_ex(const c_emulator_ctx *ctx) {
-    ctx->set_result(0); // fixme? now returns FALSE for all calls, is this correct/reliable?
+    ctx->set_result(0);
 }
 
 void hooks::read_file(c_emulator_ctx *ctx) {
@@ -557,6 +557,25 @@ void hooks::get_thread_context(c_emulator_ctx *ctx) {
 void hooks::create_thread(const c_emulator_ctx *ctx) {
     ctx->get_themida_unpacker()->on_thread_create(ctx->get_arg(2), ctx->get_arg(3));
     ctx->set_result(k_created_thread_handle);
+}
+
+void hooks::char_lower_w(c_emulator_ctx *ctx) {
+    const auto value = ctx->get_arg(0);
+    const auto lower = [](const char16_t c) {
+        return c >= u'A' && c <= u'Z' ? static_cast<char16_t>(c + (u'a' - u'A')) : c;
+    };
+
+    if (value <= UINT16_MAX) {
+        ctx->set_result(lower(static_cast<char16_t>(value)));
+        return;
+    }
+
+    for (auto address = value; const auto c = ctx->read<char16_t>(address).value(); address += sizeof(char16_t)) {
+        if (!ctx->write<char16_t>(address, lower(c))) {
+            throw std::runtime_error("CharLowerW: failed to write string");
+        }
+    }
+    ctx->set_result(value);
 }
 
 void hooks::message_box_ex_w(const c_emulator_ctx *ctx) {
@@ -927,4 +946,8 @@ void hooks::vm_enter(const c_emulator_ctx *ctx) {
     const auto vm_enter_address = ctx->get_pc();
 
     ctx->get_themida_unpacker()->on_original_pe_callback(vm_enter_address);
+}
+
+void hooks::cor_main(c_emulator_ctx *ctx) {
+    ctx->get_themida_unpacker()->on_clr_entry();
 }

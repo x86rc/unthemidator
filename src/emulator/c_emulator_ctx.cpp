@@ -171,8 +171,8 @@ static void int_callback(uc_engine *uc, const int exception, c_emulator_ctx* ctx
     dispatch_hook(uc, int3_addr, ctx);
 }
 
-static void syscall_callback(uc_engine *uc, void*) {
-    throw std::runtime_error("syscall callback!"); // fixme
+static void syscall_callback(uc_engine *, void*) {
+    throw std::runtime_error("unexpected syscall!");
 }
 
 bool c_emulator_ctx::fetch_prot_callback(uc_engine *uc, uc_mem_type, const uint64_t address, int, int64_t, c_emulator_ctx* ctx) {

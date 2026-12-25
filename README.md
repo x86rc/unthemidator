@@ -8,7 +8,7 @@ Unthemidator does **NOT** run the binary, nor does it call any APIs or execute s
 on the host machine.
 
 Unthemidator works with all kinds of Windows binaries (dll, exe, sys and others) in both x86 (32-bit) 
-and x86_64 / amd64 (64-bit) variations.
+and x86_64 / amd64 (64-bit) variations. It also supports unpacking of .NET binaries across all .NET runtime versions.
 
 After unpacking, a full PE rebuild is performed, making the unpacked binary runnable and debuggable.
 
@@ -18,6 +18,7 @@ Themida / Code Virtualizer virtual machines used in binaries.
 ## Features
 
 - [x] Full PE unpacking
+- [x] .NET binaries unpacking
 - [x] Resource unpacking
 - [x] Virtual machine decompression
 - [x] Import decryption and IAT restoration

@@ -1,7 +1,6 @@
 #ifndef UNTHEMIDATOR_C_PE_BUILDER_HPP
 #define UNTHEMIDATOR_C_PE_BUILDER_HPP
 
-#include <cstddef>
 #include <memory>
 
 #include "../unpacker/themida_structs.hpp"
@@ -20,7 +19,7 @@ public:
     void set_loader_shellcode(const std::vector<uint8_t> &shellcode);
     void set_tls_callbacks(const std::vector<uint64_t> &callbacks);
 
-    void build(const c_emulator_ctx& ctx);
+    void build(const c_emulator_ctx& ctx, bool is_dotnet = false);
 
     [[nodiscard]] const std::vector<uint8_t>& get_built_pe() const;
 private:

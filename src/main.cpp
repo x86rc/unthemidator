@@ -339,8 +339,17 @@ int main(int argc, char *argv[]) {
                 }
             },
             {
+                "mscoree.dll",
+                {
+                    { "_CorDllMain", { hooks::cor_main, 3 } },
+                    { "_CorExeMain", { hooks::cor_main, 0 } },
+                    { "_CorExeMain2", { hooks::cor_main, 5 } },
+                }
+            },
+            {
                 "user32.dll",
                 {
+                    { "CharLowerW", { hooks::char_lower_w, 1 } },
                     { "MessageBoxExW", { hooks::message_box_ex_w, 5 } }, // never called unless there's an error
                     { "MessageBoxExA", { hooks::message_box_ex_w, 5 } }, // never called unless there's an error
 
@@ -486,14 +495,14 @@ int main(int argc, char *argv[]) {
 
     // find all Themida entry points and decompress the VMs (if applicable)
     try {
-        if (!options.m_skip_startup && !options.m_skip_vm_lookup) {
+        if (!options.m_skip_startup && !options.m_skip_vm_lookup && !unpacker->is_dotnet()) {
             unpacker->decompress_vms();
+
+            std::cout << std::endl;
         }
     } catch (std::runtime_error &e) {
         std::cerr << "[unthemidator] failed to decompress VMs: " << e.what() << std::endl;
     }
-
-    std::cout << std::endl;
 
     start = std::chrono::high_resolution_clock::now();
 
@@ -502,14 +511,17 @@ int main(int argc, char *argv[]) {
 
     pe_builder->set_entry_rva(unpacker->get_oep_rva());
     pe_builder->set_imports(unpacker->get_recovered_imports());
-    pe_builder->set_tls_callbacks(unpacker->get_tls_callbacks());
 
-    if (!options.m_skip_loader) {
+    if (!unpacker->is_dotnet()) {
+        pe_builder->set_tls_callbacks(unpacker->get_tls_callbacks());
+    }
+
+    if (!options.m_skip_loader && !unpacker->is_dotnet()) {
         pe_builder->set_loader_shellcode(unpacker->get_loader_shellcode());
     }
 
     try {
-        pe_builder->build(*emulator_ctx);
+        pe_builder->build(*emulator_ctx, unpacker->is_dotnet());
 
         // save rebuilt PE file
         const auto &bin = pe_builder->get_built_pe();
@@ -558,10 +570,13 @@ int main(int argc, char *argv[]) {
     end = std::chrono::high_resolution_clock::now();
     duration = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
 
-    std::cout << "[unthemidator] PE built in " << duration <<
-        " ms, saved unpacked PE file: " << output_path << std::endl;
-
+    std::cout << "[unthemidator] PE built in " << duration << " ms, saved unpacked PE file: " << output_path << std::endl;
     std::cout << "[unthemidator] Detected Themida version: " << unpacker->get_themida_version() << std::endl;
+
+    if (unpacker->is_dotnet()) {
+        std::cout << "[unthemidator] target is .NET binary, runtime: " <<
+            unpacker->get_net_rt_version() << std::endl;
+    }
 
     if (argc == 1) {
         std::cout << std::endl << "[unthemidator] press any key to exit..." << std::endl;
