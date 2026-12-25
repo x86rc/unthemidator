@@ -29,13 +29,19 @@ public:
 
     [[nodiscard]] std::string get_themida_version() const;
 
+    [[nodiscard]] bool is_dotnet() const { return m_is_dotnet; }
+    [[nodiscard]] std::string get_net_rt_version() const { return m_net_runtime_version.value_or("unknown"); }
+
     // helper functions, for internal use
     void on_region_save(uint64_t address, uint32_t size);
     void on_region_made_writable(uint64_t address, uint32_t size);
     void on_original_pe_callback(uint64_t address);
+    void on_clr_entry();
     void on_thread_create(uint64_t address, uint64_t param) const;
+
 private:
     void initialize_runtime_regions();
+
     [[nodiscard]] static bool preserves_entry_flags(const c_intel_function &function);
     [[nodiscard]] bool is_vm_enter(uint64_t address, std::shared_ptr<c_intel_function> disassembled);
     [[nodiscard]] std::shared_ptr<s_themida_vm_handler> discover_vm_handler(uint64_t address);
@@ -65,6 +71,9 @@ private:
     uint64_t m_real_entry_address = 0;
 
 	s_unpacker_options m_options;
+
+    bool m_is_dotnet = false;
+    std::optional<std::string> m_net_runtime_version = std::nullopt;
 
     bool m_is_multi_vm = false;
     bool m_is_v4 = false;

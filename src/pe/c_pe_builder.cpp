@@ -68,30 +68,32 @@ void c_pe_builder::set_tls_callbacks(const std::vector<uint64_t> &callbacks) {
     m_replace_tls_callbacks = true;
 }
 
-void c_pe_builder::build(const c_emulator_ctx& ctx) {
+void c_pe_builder::build(const c_emulator_ctx& ctx, const bool is_dotnet) {
     auto mapped_image = m_memory_manager->get_mapped_image();
 
-    // Locate the live resource entry using trusted headers, never the potentially
-    // damaged DOS/NT/optional headers in Unicorn. Only this 8-byte entry is read.
+    // Read live resource and CLR directories using trusted header offsets.
     const auto &original = m_pe_image->get_mapped_image();
 
     const auto original_dos = read_at<s_dos_header>(original, 0);
-    const auto original_optional = static_cast<size_t>(original_dos.e_lfanew) +
-        sizeof(uint32_t) + sizeof(s_coff_header);
+    const auto original_optional = static_cast<size_t>(original_dos.e_lfanew) + sizeof(uint32_t) + sizeof(s_coff_header);
 
     const auto directories_offset = m_pe_image->is_x64() ? offsetof(s_optional_header_64, data_directory) :
         offsetof(s_optional_header_32, data_directory);
 
-    const auto resource_offset = original_optional + directories_offset +
-        k_directory_entry_resource * sizeof(s_data_directory);
+    for (const auto index : { k_directory_entry_resource, k_directory_entry_com_descriptor }) {
+        const auto offset = original_optional + directories_offset + index * sizeof(s_data_directory);
 
-    (void)read_at<s_data_directory>(original, resource_offset);
+        (void)read_at<s_data_directory>(original, offset);
 
-    const auto resource = ctx.read<s_data_directory>(m_pe_image->get_image_base() + resource_offset);
-    if (!resource) {
-        throw std::runtime_error("pe builder: failed to read live resource directory");
+        const auto directory = ctx.read<s_data_directory>(m_pe_image->get_image_base() + offset);
+
+        if (!directory) {
+            throw std::runtime_error("pe builder: failed to read live data directory");
+        }
+
+        write_at(mapped_image, offset, *directory);
     }
-    write_at(mapped_image, resource_offset, *resource);
+
     const auto dos = read_at<s_dos_header>(mapped_image, 0);
 
     if (dos.e_magic != k_dos_magic) {
@@ -128,7 +130,9 @@ void c_pe_builder::build(const c_emulator_ctx& ctx) {
         throw std::runtime_error("pe builder: truncated PE headers");
     }
 
-    update_original_imports(mapped_image, m_imports.empty());
+    if (!is_dotnet) {
+        update_original_imports(mapped_image, m_imports.empty());
+    }
 
     m_built_file = std::vector<uint8_t>(headers_size, 0);
     memcpy(m_built_file.data(), mapped_image.data(), headers_size);
@@ -209,13 +213,45 @@ void c_pe_builder::build(const c_emulator_ctx& ctx) {
 
     write_at(m_built_file, optional_offset + 0x3C, headers_size);
 
+    if (is_dotnet) {
+        uint64_t image_end = headers_size;
+        uint32_t code_size = 0, data_size = 0;
+
+        for (uint32_t i = 0; i < coff.number_of_sections; ++i) {
+            const auto section = read_at<s_section_header>(m_built_file, section_table_offset + i * sizeof(s_section_header));
+
+            image_end = std::max(image_end, static_cast<uint64_t>(section.virtual_address) +
+                std::max(section.virtual_size, section.size_of_raw_data));
+
+            if (section.characteristics & k_scn_cnt_code) {
+                code_size += section.size_of_raw_data;
+            }
+
+            if (section.characteristics & k_scn_cnt_initialized_data) {
+                data_size += section.size_of_raw_data;
+            }
+        }
+
+        write_at(m_built_file, optional_offset + 0x38,
+            align_up(image_end, read_at<uint32_t>(mapped_image, optional_offset + 0x20)));
+
+        write_at(m_built_file, optional_offset + 0x04, code_size);
+        write_at(m_built_file, optional_offset + 0x08, data_size);
+    }
+
     rename_sections();
 
     build_import_descriptor();
-    build_tls();
+
+    if (is_dotnet) {
+        set_data_directory(k_directory_entry_tls, 0, 0);
+    } else {
+        build_tls();
+    }
 
     set_data_directory(k_directory_entry_basereloc, 0, 0);
     write_at<uint16_t>(m_built_file, coff_offset + offsetof(s_coff_header, characteristics), coff.characteristics | 1);
+
     const auto dll_flags = read_at<uint16_t>(m_built_file, optional_offset + offsetof(s_optional_header_32, dll_characteristics));
     write_at<uint16_t>(m_built_file, optional_offset + offsetof(s_optional_header_32, dll_characteristics), dll_flags & ~0x60);
 }

@@ -5,6 +5,13 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+option(UNTHEMIDATOR_WITH_UNICORN "Build the Unicorn backend" ON)
+option(UNTHEMIDATOR_WITH_X86RC "Build the x86rc-emu backend" ON)
+
+if(NOT UNTHEMIDATOR_WITH_UNICORN AND NOT UNTHEMIDATOR_WITH_X86RC)
+    message(FATAL_ERROR "At least one emulator backend must be enabled")
+endif()
+
 add_library(project_warnings INTERFACE)
 
 if(MSVC)
@@ -33,11 +40,7 @@ set(ZYDIS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(ZYDIS_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
 set(ZYDIS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 
-set(UNICORN_ARCH "x86" CACHE STRING "Enabled unicorn architectures" FORCE)
-set(UNICORN_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-
 add_subdirectory(dependencies/zydis)
-add_subdirectory(dependencies/unicorn)
 
 add_executable(unthemidator
         src/main.cpp
@@ -51,6 +54,8 @@ add_executable(unthemidator
         src/memory/c_memory_manager.hpp
         src/emulator/c_emulator_ctx.cpp
         src/emulator/c_emulator_ctx.hpp
+        src/emulator/c_emulator_backend.cpp
+        src/emulator/c_emulator_backend.hpp
         src/emulator/c_emulator.cpp
         src/emulator/c_emulator.hpp
         src/emulator/windows.hpp
@@ -83,9 +88,47 @@ target_include_directories(unthemidator PUBLIC
 
 target_link_libraries(unthemidator PRIVATE
         Zydis
-        unicorn
         project_warnings
 )
+
+target_compile_definitions(unthemidator PRIVATE
+        UNTHEMIDATOR_WITH_UNICORN=$<BOOL:${UNTHEMIDATOR_WITH_UNICORN}>
+        UNTHEMIDATOR_WITH_X86RC=$<BOOL:${UNTHEMIDATOR_WITH_X86RC}>
+)
+
+if(UNTHEMIDATOR_WITH_UNICORN)
+    set(UNICORN_ARCH "x86" CACHE STRING "Enabled unicorn architectures" FORCE)
+    set(UNICORN_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+
+    add_subdirectory(dependencies/unicorn)
+    target_sources(unthemidator PRIVATE src/emulator/c_unicorn_backend.cpp)
+    target_link_libraries(unthemidator PRIVATE unicorn)
+endif()
+
+if(UNTHEMIDATOR_WITH_X86RC)
+    find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{USERPROFILE}/.cargo/bin" REQUIRED)
+
+    set(X86RC_EMU_DIR "${CMAKE_CURRENT_SOURCE_DIR}/dependencies/x86rc-emu" CACHE PATH "")
+
+    set(X86RC_EMU_LIBRARY
+            "${CMAKE_CURRENT_BINARY_DIR}/x86rc-emu/release/${CMAKE_STATIC_LIBRARY_PREFIX}x86rc_emu_c${CMAKE_STATIC_LIBRARY_SUFFIX}")
+
+    add_custom_target(x86rc_emu
+            COMMAND "${CARGO_EXECUTABLE}" build --release --locked
+            --manifest-path "${X86RC_EMU_DIR}/bindings/c/Cargo.toml"
+            --target-dir "${CMAKE_CURRENT_BINARY_DIR}/x86rc-emu"
+            BYPRODUCTS "${X86RC_EMU_LIBRARY}"
+    )
+
+    add_dependencies(unthemidator x86rc_emu)
+    target_sources(unthemidator PRIVATE src/emulator/c_x86rc_backend.cpp)
+    target_include_directories(unthemidator PRIVATE "${X86RC_EMU_DIR}/bindings/c/include")
+
+    target_link_libraries(unthemidator PRIVATE
+            "${X86RC_EMU_LIBRARY}"
+            $<IF:$<BOOL:${WIN32}>,ntdll,pthread;dl>
+    )
+endif()
 
 target_compile_features(unthemidator PRIVATE cxx_std_20)
 

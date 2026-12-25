@@ -13,7 +13,7 @@ using namespace unthemidator::windows;
 
 namespace {
 
-void setup_x86_segments(uc_engine *uc, c_memory_manager *memory_manager, const uint32_t fs_base, const bool kernel) {
+void setup_x86_segments(c_emulator_backend *backend, c_memory_manager *memory_manager, const uint32_t fs_base, const bool kernel) {
     const auto gdt_base = memory_manager->allocate_helper_stub(0x1000);
 
     if (gdt_base > UINT32_MAX - 0x1000) {
@@ -33,25 +33,19 @@ void setup_x86_segments(uc_engine *uc, c_memory_manager *memory_manager, const u
     gdt[3] = descriptor(fs_base, kernel ? 0x92 : 0xF2);
     gdt[4] = descriptor(0, 0x92);
 
-    auto last_error = uc_mem_map(uc, gdt_base, 0x1000, UC_PROT_READ | UC_PROT_WRITE);
+    auto last_error = backend->map_memory(gdt_base, 0x1000, k_permission_read | k_permission_write);
 
-    if (last_error != UC_ERR_OK) {
-        throw std::runtime_error("[uc] GDT map failed: " + std::to_string(last_error));
+    if (last_error != e_emulator_error::k_ok) {
+        throw std::runtime_error("[emulator] GDT map failed: " + std::to_string(static_cast<int>(last_error)));
     }
 
-    last_error = uc_mem_write(uc, gdt_base, gdt.data(), sizeof(gdt));
+    last_error = backend->write_memory(gdt_base, gdt.data(), sizeof(gdt));
 
-    if (last_error != UC_ERR_OK) {
-        throw std::runtime_error("[uc] GDT write failed: " + std::to_string(last_error));
+    if (last_error != e_emulator_error::k_ok) {
+        throw std::runtime_error("[emulator] GDT write failed: " + std::to_string(static_cast<int>(last_error)));
     }
 
-    uc_x86_mmr gdtr{};
-    gdtr.base = gdt_base;
-    gdtr.limit = sizeof(gdt) - 1;
-
-    if (uc_reg_write(uc, UC_X86_REG_GDTR, &gdtr) != UC_ERR_OK) {
-        throw std::runtime_error("[uc] GDTR initialization failed");
-    }
+    backend->write_gdt(gdt_base, sizeof(gdt) - 1);
 
     const uint16_t privilege = kernel ? 0 : 3;
     const uint16_t cs = (1 << 3) | privilege;
@@ -59,18 +53,40 @@ void setup_x86_segments(uc_engine *uc, c_memory_manager *memory_manager, const u
     const uint16_t fs = (3 << 3) | privilege;
     const uint16_t ss = 4 << 3; // unicorn keeps CPL 0 when writing CS
 
-    if (uc_reg_write(uc, UC_X86_REG_CS, &cs) != UC_ERR_OK || uc_reg_write(uc, UC_X86_REG_DS, &ds) != UC_ERR_OK ||
-        uc_reg_write(uc, UC_X86_REG_SS, &ss) != UC_ERR_OK || uc_reg_write(uc, UC_X86_REG_ES, &ds) != UC_ERR_OK ||
-        uc_reg_write(uc, UC_X86_REG_GS, &ds) != UC_ERR_OK || uc_reg_write(uc, UC_X86_REG_FS, &fs) != UC_ERR_OK) {
-        throw std::runtime_error("[uc] x86 segment initialization failed");
+    backend->write_register(e_x86_register::k_cs, cs);
+    backend->write_register(e_x86_register::k_ds, ds);
+    backend->write_register(e_x86_register::k_ss, ss);
+    backend->write_register(e_x86_register::k_es, ds);
+    backend->write_register(e_x86_register::k_gs, ds);
+    backend->write_register(e_x86_register::k_fs, fs);
+}
+
+void setup_amd64_segments(c_emulator_backend *backend, c_memory_manager *memory_manager, const uint64_t gs_base) {
+    const auto gdt_base = memory_manager->allocate_helper_stub(0x1000);
+
+    // install descriptors before loading segment selectors
+    const std::array<uint64_t, 3> gdt = { 0, 0x00AF9A000000FFFFULL, 0x00CF92000000FFFFULL };
+
+    if (backend->map_memory(gdt_base, 0x1000, k_permission_read | k_permission_write) != e_emulator_error::k_ok ||
+        backend->write_memory(gdt_base, gdt.data(), sizeof(gdt)) != e_emulator_error::k_ok) {
+        //
+        throw std::runtime_error("emulator: failed to initialize long mode gdt");
     }
+
+    backend->write_gdt(gdt_base, sizeof(gdt) - 1);
+    backend->write_register(e_x86_register::k_cs, 8);
+    backend->write_register(e_x86_register::k_ds, 16);
+    backend->write_register(e_x86_register::k_ss, 16);
+    backend->write_register(e_x86_register::k_es, 16);
+    backend->write_register(e_x86_register::k_gs, 16);
+    backend->write_register(e_x86_register::k_gs_base, gs_base);
 }
 
 }
 
 c_emulator::c_emulator(const e_architecture architecture, const e_platform platform,
-    const std::shared_ptr<c_memory_manager> &memory_manager) : m_platform(platform),
-    m_architecture(architecture), m_memory_manager(memory_manager) {
+    const std::shared_ptr<c_memory_manager> &memory_manager, const e_emulator_backend backend) : m_platform(platform),
+    m_architecture(architecture), m_backend(backend), m_memory_manager(memory_manager) {
     //
     switch (m_architecture) {
         case e_architecture::k_x86: {
@@ -89,12 +105,12 @@ c_emulator::c_emulator(const e_architecture architecture, const e_platform platf
 }
 
 std::shared_ptr<c_emulator_ctx> c_emulator::create_context() {
-    const auto uc = create_uc_engine();
+    auto backend = make_emulator_backend(m_backend, m_architecture);
 
-    // Share the memory manager's backing page so updates are visible immediately.
-    if (uc_mem_map_ptr(uc, c_memory::k_shared_data_base, c_memory::k_shared_data_size, UC_PROT_READ,
-        const_cast<s_kuser_shared_data*>(&m_memory_manager->get_shared_data())) != UC_ERR_OK) {
-        uc_close(uc);
+    const auto& shared_data = m_memory_manager->get_shared_data();
+
+    if (backend->map_memory(c_memory::k_shared_data_base, c_memory::k_shared_data_size, k_permission_read) != e_emulator_error::k_ok ||
+        backend->write_memory(c_memory::k_shared_data_base, &shared_data, sizeof(shared_data)) != e_emulator_error::k_ok) {
         throw std::runtime_error("emulator: failed to map KUSER_SHARED_DATA");
     }
 
@@ -108,28 +124,28 @@ std::shared_ptr<c_emulator_ctx> c_emulator::create_context() {
     }
 
     // map binary dump
-    auto last_error = uc_mem_map(uc, m_memory_manager->get_image_base(),
-        m_memory_manager->get_image_size(), UC_PROT_ALL);
+    auto last_error = backend->map_memory(m_memory_manager->get_image_base(),
+        m_memory_manager->get_image_size(), k_permission_all);
 
-    if (last_error != UC_ERR_OK) {
-        throw std::runtime_error("[uc] map #1 failed: " + std::to_string(last_error));
+    if (last_error != e_emulator_error::k_ok) {
+        throw std::runtime_error("[emulator] map #1 failed: " + std::to_string(static_cast<int>(last_error)));
     }
 
     const auto& mapped_image = m_memory_manager->get_mapped_image();
 
-    last_error = uc_mem_write(uc, m_memory_manager->get_image_base(), mapped_image.data(),
+    last_error = backend->write_memory(m_memory_manager->get_image_base(), mapped_image.data(),
         mapped_image.size());
 
-    if (last_error != UC_ERR_OK) {
-        throw std::runtime_error("[uc] write #1 failed: " + std::to_string(last_error));
+    if (last_error != e_emulator_error::k_ok) {
+        throw std::runtime_error("[emulator] write #1 failed: " + std::to_string(static_cast<int>(last_error)));
     }
 
     // map stack dump
-    last_error = uc_mem_map(uc, m_memory_manager->get_stack_base(), m_memory_manager->get_stack_size(),
-        UC_PROT_READ | UC_PROT_WRITE);
+    last_error = backend->map_memory(m_memory_manager->get_stack_base(), m_memory_manager->get_stack_size(),
+        k_permission_read | k_permission_write);
 
-    if (last_error != UC_ERR_OK) {
-        throw std::runtime_error("[uc] map #2 failed: " + std::to_string(last_error));
+    if (last_error != e_emulator_error::k_ok) {
+        throw std::runtime_error("[emulator] map #2 failed: " + std::to_string(static_cast<int>(last_error)));
     }
 
     // initialize registers
@@ -144,8 +160,8 @@ std::shared_ptr<c_emulator_ctx> c_emulator::create_context() {
             const auto esp = static_cast<uint32_t>(m_memory_manager->get_initial_stack_pointer());
             const auto ebp = static_cast<uint32_t>(m_memory_manager->get_stack_base());
 
-            uc_reg_write(uc, UC_X86_REG_ESP, &esp);
-            uc_reg_write(uc, UC_X86_REG_EBP, &ebp);
+            backend->write_register(e_x86_register::k_esp, esp);
+            backend->write_register(e_x86_register::k_ebp, ebp);
 
             break;
         }
@@ -154,8 +170,8 @@ std::shared_ptr<c_emulator_ctx> c_emulator::create_context() {
             const auto rsp = m_memory_manager->get_initial_stack_pointer();
             const auto rbp = m_memory_manager->get_stack_base();
 
-            uc_reg_write(uc, UC_X86_REG_RSP, &rsp);
-            uc_reg_write(uc, UC_X86_REG_RBP, &rbp);
+            backend->write_register(e_x86_register::k_rsp, rsp);
+            backend->write_register(e_x86_register::k_rbp, rbp);
 
             break;
         }
@@ -167,12 +183,12 @@ std::shared_ptr<c_emulator_ctx> c_emulator::create_context() {
     // initialize thread state based on platform type
     switch (m_platform) {
         case e_platform::k_windows: {
-            setup_windows_env(uc);
+            setup_windows_env(backend.get());
             break;
         }
 
         case e_platform::k_windows_driver: {
-            setup_windows_kernel_env(uc);
+            setup_windows_kernel_env(backend.get());
             break;
         }
 
@@ -180,7 +196,7 @@ std::shared_ptr<c_emulator_ctx> c_emulator::create_context() {
             throw std::runtime_error("emulator: unsupported platform");
     }
 
-    const auto ctx = std::make_shared<c_emulator_ctx>(this, uc, m_memory_manager);
+    const auto ctx = std::make_shared<c_emulator_ctx>(this, std::move(backend), m_memory_manager);
 
     if (m_platform == e_platform::k_windows) {
         ctx->initialize_windows_ldr();
@@ -219,42 +235,7 @@ uint32_t c_emulator::get_instr_length(const uint64_t address) {
     return instruction.length;
 }
 
-uc_engine* c_emulator::create_uc_engine() const {
-    uc_engine *uc = nullptr;
-
-    // create unicorn engine instance
-    switch (m_architecture) {
-        case e_architecture::k_x86: {
-            if (uc_open(UC_ARCH_X86, UC_MODE_32, &uc) != UC_ERR_OK) {
-                throw std::runtime_error("uc_open failed");
-            }
-
-            break;
-        }
-
-        case e_architecture::k_amd64: {
-            if (uc_open(UC_ARCH_X86, UC_MODE_64, &uc) != UC_ERR_OK) {
-                throw std::runtime_error("uc_open failed");
-            }
-
-            break;
-        }
-
-        default:
-            throw std::runtime_error("emulator: unsupported architecture");
-    }
-
-    // map virtual addresses to physical addresses to allow custom virtual regions mapping
-    if (uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL)) {
-        throw std::runtime_error("failed to set TLB to virtual");
-    }
-
-    uc_ctl_flush_tlb(uc);
-
-    return uc;
-}
-
-void c_emulator::setup_windows_env(uc_engine *uc) const {
+void c_emulator::setup_windows_env(c_emulator_backend *backend) const {
     if (m_architecture == e_architecture::k_x86) {
         std::array<uint8_t, 0x1000> peb{};
         std::array<uint8_t, 0x1000> teb{};
@@ -285,30 +266,30 @@ void c_emulator::setup_windows_env(uc_engine *uc) const {
         write32(teb, 0x20, k_process_id);
         write32(teb, 0x24, k_thread_id);
 
-        // allocate memory regions for windows structs in unicorn
-        auto last_error = uc_mem_map(uc, ldr_data_base, 0x1000, UC_PROT_READ | UC_PROT_WRITE);
+        // allocate memory regions for windows structs in guest memory
+        auto last_error = backend->map_memory(ldr_data_base, 0x1000, k_permission_read | k_permission_write);
 
-        if (last_error != UC_ERR_OK) {
-            throw std::runtime_error("[uc] map #1 failed: " + std::to_string(last_error));
+        if (last_error != e_emulator_error::k_ok) {
+            throw std::runtime_error("[emulator] map #1 failed: " + std::to_string(static_cast<int>(last_error)));
         }
 
-        last_error = uc_mem_map(uc, peb_base, 0x1000, UC_PROT_READ | UC_PROT_WRITE);
+        last_error = backend->map_memory(peb_base, 0x1000, k_permission_read | k_permission_write);
 
-        if (last_error != UC_ERR_OK) {
-            throw std::runtime_error("[uc] map #2 failed: " + std::to_string(last_error));
+        if (last_error != e_emulator_error::k_ok) {
+            throw std::runtime_error("[emulator] map #2 failed: " + std::to_string(static_cast<int>(last_error)));
         }
 
-        last_error = uc_mem_map(uc, teb_base, 0x1000, UC_PROT_READ | UC_PROT_WRITE);
+        last_error = backend->map_memory(teb_base, 0x1000, k_permission_read | k_permission_write);
 
-        if (last_error != UC_ERR_OK) {
-            throw std::runtime_error("[uc] map #3 failed: " + std::to_string(last_error));
+        if (last_error != e_emulator_error::k_ok) {
+            throw std::runtime_error("[emulator] map #3 failed: " + std::to_string(static_cast<int>(last_error)));
         }
 
-        uc_mem_write(uc, ldr_data_base, ldr_data.data(), ldr_data.size());
-        uc_mem_write(uc, peb_base, peb.data(), peb.size());
-        uc_mem_write(uc, teb_base, teb.data(), teb.size());
+        backend->write_memory(ldr_data_base, ldr_data.data(), ldr_data.size());
+        backend->write_memory(peb_base, peb.data(), peb.size());
+        backend->write_memory(teb_base, teb.data(), teb.size());
 
-        setup_x86_segments(uc, m_memory_manager.get(), static_cast<uint32_t>(teb_base), false);
+        setup_x86_segments(backend, m_memory_manager.get(), static_cast<uint32_t>(teb_base), false);
     } else {
         s_peb peb{};
         s_teb teb{};
@@ -333,58 +314,33 @@ void c_emulator::setup_windows_env(uc_engine *uc) const {
         *reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(&teb) + 0x40) = k_process_id;
         *reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(&teb) + 0x48) = k_thread_id;
 
-        // allocate memory regions for windows structs in unicorn
-        auto last_error = uc_mem_map(uc, ldr_data_base, 0x1000, UC_PROT_READ | UC_PROT_WRITE);
+        // allocate memory regions for windows structs in guest memory
+        auto last_error = backend->map_memory(ldr_data_base, 0x1000, k_permission_read | k_permission_write);
 
-        if (last_error != UC_ERR_OK) {
-            throw std::runtime_error("[uc] map #1 failed: " + std::to_string(last_error));
+        if (last_error != e_emulator_error::k_ok) {
+            throw std::runtime_error("[emulator] map #1 failed: " + std::to_string(static_cast<int>(last_error)));
         }
 
-        last_error = uc_mem_map(uc, peb_base, peb_size, UC_PROT_READ | UC_PROT_WRITE);
+        last_error = backend->map_memory(peb_base, peb_size, k_permission_read | k_permission_write);
 
-        if (last_error != UC_ERR_OK) {
-            throw std::runtime_error("[uc] map #2 failed: " + std::to_string(last_error));
+        if (last_error != e_emulator_error::k_ok) {
+            throw std::runtime_error("[emulator] map #2 failed: " + std::to_string(static_cast<int>(last_error)));
         }
 
-        last_error = uc_mem_map(uc, teb_base, teb_size, UC_PROT_READ | UC_PROT_WRITE);
+        last_error = backend->map_memory(teb_base, teb_size, k_permission_read | k_permission_write);
 
-        if (last_error != UC_ERR_OK) {
-            throw std::runtime_error("[uc] map #3 failed: " + std::to_string(last_error));
+        if (last_error != e_emulator_error::k_ok) {
+            throw std::runtime_error("[emulator] map #3 failed: " + std::to_string(static_cast<int>(last_error)));
         }
 
-        uc_mem_write(uc, ldr_data_base, &ldr_data, sizeof(ldr_data));
-        uc_mem_write(uc, peb_base, &peb, sizeof(peb));
-        uc_mem_write(uc, teb_base, &teb, sizeof(teb));
+        backend->write_memory(ldr_data_base, &ldr_data, sizeof(ldr_data));
+        backend->write_memory(peb_base, &peb, sizeof(peb));
+        backend->write_memory(teb_base, &teb, sizeof(teb));
 
-        // write MSR with TEB base addr
-        uc_x86_msr msr{};
-        msr.rid = static_cast<uint32_t>(e_msr::k_ia32_gs_base);
-        msr.value = teb_base;
-
-        uc_reg_write(uc, UC_X86_REG_MSR, &msr);
     }
 
     if (m_architecture == e_architecture::k_amd64) {
-        // create segment registers
-        s_segment_selector cs = {};
-        cs.fields.index = 1;
-        uc_reg_write(uc, UC_X86_REG_CS, &cs.all);
-
-        s_segment_selector ds = {};
-        ds.fields.index = 2;
-        uc_reg_write(uc, UC_X86_REG_DS, &ds.all);
-
-        s_segment_selector ss = {};
-        ss.fields.index = 2;
-        uc_reg_write(uc, UC_X86_REG_SS, &ss.all);
-
-        s_segment_selector es = {};
-        es.fields.index = 2;
-        uc_reg_write(uc, UC_X86_REG_ES, &es.all);
-
-        s_segment_selector gs = {};
-        gs.fields.index = 2;
-        uc_reg_write(uc, UC_X86_REG_GS, &gs.all);
+        setup_amd64_segments(backend, m_memory_manager.get(), m_memory_manager->get_address_by_tag("TEB").value());
     }
 
     s_flag_register eflags = {};
@@ -392,10 +348,10 @@ void c_emulator::setup_windows_env(uc_engine *uc) const {
     eflags.fields.intf = 1;
     eflags.fields.reserved1 = 1;
 
-    uc_reg_write(uc, UC_X86_REG_EFLAGS, &eflags.all);
+    backend->write_register(e_x86_register::k_eflags, eflags.all);
 }
 
-void c_emulator::setup_windows_kernel_env(uc_engine *uc) const {
+void c_emulator::setup_windows_kernel_env(c_emulator_backend *backend) const {
     if (m_architecture == e_architecture::k_x86) {
         std::array<uint8_t, 0x1000> kpcr{};
         std::array<uint8_t, 0x1000> kthread{};
@@ -421,23 +377,23 @@ void c_emulator::setup_windows_kernel_env(uc_engine *uc) const {
         // KPCR.Prcb.CurrentThread at fs:[0x124]
         write32(kpcr, 0x124, static_cast<uint32_t>(kthread_base));
 
-        // allocate memory regions for kernel structs in unicorn
-        auto last_error = uc_mem_map(uc, kpcr_base, 0x1000, UC_PROT_READ | UC_PROT_WRITE);
+        // allocate memory regions for kernel structs in guest memory
+        auto last_error = backend->map_memory(kpcr_base, 0x1000, k_permission_read | k_permission_write);
 
-        if (last_error != UC_ERR_OK) {
-            throw std::runtime_error("[uc] map #1 failed: " + std::to_string(last_error));
+        if (last_error != e_emulator_error::k_ok) {
+            throw std::runtime_error("[emulator] map #1 failed: " + std::to_string(static_cast<int>(last_error)));
         }
 
-        last_error = uc_mem_map(uc, kthread_base, 0x1000, UC_PROT_READ | UC_PROT_WRITE);
+        last_error = backend->map_memory(kthread_base, 0x1000, k_permission_read | k_permission_write);
 
-        if (last_error != UC_ERR_OK) {
-            throw std::runtime_error("[uc] map #2 failed: " + std::to_string(last_error));
+        if (last_error != e_emulator_error::k_ok) {
+            throw std::runtime_error("[emulator] map #2 failed: " + std::to_string(static_cast<int>(last_error)));
         }
 
-        uc_mem_write(uc, kpcr_base, kpcr.data(), kpcr.size());
-        uc_mem_write(uc, kthread_base, kthread.data(), kthread.size());
+        backend->write_memory(kpcr_base, kpcr.data(), kpcr.size());
+        backend->write_memory(kthread_base, kthread.data(), kthread.size());
 
-        setup_x86_segments(uc, m_memory_manager.get(), static_cast<uint32_t>(kpcr_base), true);
+        setup_x86_segments(backend, m_memory_manager.get(), static_cast<uint32_t>(kpcr_base), true);
     } else {
         s_kpcr kpcr{};
         s_kthread kthread{};
@@ -460,52 +416,26 @@ void c_emulator::setup_windows_kernel_env(uc_engine *uc) const {
         // KTHREAD basic setup — most emulation paths touch these
         *reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(&kthread) + 0x220) = kthread_base;
 
-        // allocate memory regions for kernel structs in unicorn
-        auto last_error = uc_mem_map(uc, kpcr_base, kpcr_size, UC_PROT_READ | UC_PROT_WRITE);
+        // allocate memory regions for kernel structs in guest memory
+        auto last_error = backend->map_memory(kpcr_base, kpcr_size, k_permission_read | k_permission_write);
 
-        if (last_error != UC_ERR_OK) {
-            throw std::runtime_error("[uc] map #1 failed: " + std::to_string(last_error));
+        if (last_error != e_emulator_error::k_ok) {
+            throw std::runtime_error("[emulator] map #1 failed: " + std::to_string(static_cast<int>(last_error)));
         }
 
-        last_error = uc_mem_map(uc, kthread_base, kthread_size, UC_PROT_READ | UC_PROT_WRITE);
+        last_error = backend->map_memory(kthread_base, kthread_size, k_permission_read | k_permission_write);
 
-        if (last_error != UC_ERR_OK) {
-            throw std::runtime_error("[uc] map #2 failed: " + std::to_string(last_error));
+        if (last_error != e_emulator_error::k_ok) {
+            throw std::runtime_error("[emulator] map #2 failed: " + std::to_string(static_cast<int>(last_error)));
         }
 
-        uc_mem_write(uc, kpcr_base, &kpcr, sizeof(kpcr));
-        uc_mem_write(uc, kthread_base, &kthread, sizeof(kthread));
+        backend->write_memory(kpcr_base, &kpcr, sizeof(kpcr));
+        backend->write_memory(kthread_base, &kthread, sizeof(kthread));
 
-        // write MSR with KPCR base addr
-        uc_x86_msr msr{};
-        msr.rid = static_cast<uint32_t>(e_msr::k_ia32_gs_base);
-        msr.value = kpcr_base;
-
-        uc_reg_write(uc, UC_X86_REG_MSR, &msr);
     }
 
     if (m_architecture == e_architecture::k_amd64) {
-        // create segment registers — kernel selectors
-        s_segment_selector cs = {};
-        cs.fields.index = 1;
-        cs.fields.rpl = 0;
-        uc_reg_write(uc, UC_X86_REG_CS, &cs.all);
-
-        s_segment_selector ds = {};
-        ds.fields.index = 2;
-        uc_reg_write(uc, UC_X86_REG_DS, &ds.all);
-
-        s_segment_selector ss = {};
-        ss.fields.index = 2;
-        uc_reg_write(uc, UC_X86_REG_SS, &ss.all);
-
-        s_segment_selector es = {};
-        es.fields.index = 2;
-        uc_reg_write(uc, UC_X86_REG_ES, &es.all);
-
-        s_segment_selector gs = {};
-        gs.fields.index = 2;
-        uc_reg_write(uc, UC_X86_REG_GS, &gs.all);
+        setup_amd64_segments(backend, m_memory_manager.get(), m_memory_manager->get_address_by_tag("KPCR").value());
     }
 
     s_flag_register eflags = {};
@@ -513,5 +443,5 @@ void c_emulator::setup_windows_kernel_env(uc_engine *uc) const {
     eflags.fields.intf = 1;
     eflags.fields.reserved1 = 1;
 
-    uc_reg_write(uc, UC_X86_REG_EFLAGS, &eflags.all);
+    backend->write_register(e_x86_register::k_eflags, eflags.all);
 }

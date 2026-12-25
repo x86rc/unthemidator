@@ -16,7 +16,7 @@ namespace {
     bool read_conversion_input(c_emulator_ctx *ctx, uint64_t address, const int count, std::vector<T> &input) {
         if (count != -1) {
             input.resize(static_cast<size_t>(count));
-            return uc_mem_read(ctx->get_uc(), address, input.data(), input.size() * sizeof(T)) == UC_ERR_OK;
+            return ctx->read_memory(address, input.data(), input.size() * sizeof(T)) == e_emulator_error::k_ok;
         }
 
         while (true) {
@@ -77,7 +77,7 @@ namespace {
         const auto base = ctx->allocate_storage(size, "local_file");
 
         if (const auto copy_size = std::min<uint64_t>(size, remaining);
-            uc_mem_write(ctx->get_uc(), base, file.data() + offset, copy_size) != UC_ERR_OK) {
+            ctx->write_memory(base, file.data() + offset, copy_size) != e_emulator_error::k_ok) {
             //
             ctx->free_storage(base);
 
@@ -177,8 +177,8 @@ namespace {
         }
 
         if (new_prot != k_protection_marker) {
-            if (uc_mem_write(ctx->get_uc(), old_prot_ptr,
-                             &k_protection_marker, sizeof(k_protection_marker)) != UC_ERR_OK) {
+            if (ctx->write_memory(old_prot_ptr,
+                             &k_protection_marker, sizeof(k_protection_marker)) != e_emulator_error::k_ok) {
                 //
                 throw std::runtime_error("failed to write old memory protection");
             }
@@ -199,7 +199,7 @@ void hooks::get_module_handle(const c_emulator_ctx *ctx) {
     }
 
     char buffer[64]{};
-    uc_mem_read(ctx->get_uc(), name_ptr, buffer, sizeof(buffer));
+    ctx->read_memory(name_ptr, buffer, sizeof(buffer));
 
     const auto module_name = std::string(buffer);
 
@@ -216,7 +216,7 @@ void hooks::get_module_handle(const c_emulator_ctx *ctx) {
 
     if (module_handle) {
         std::cout << "[unthemidator][runtime] loaded module: " << module_name << " (forwarded to unthemidator.dummy) - 0x" <<
-                std::hex << module_handle << std::dec << std::endl;
+            std::hex << module_handle << std::dec << std::endl;
     } else {
         std::cerr << "[unthemidator][runtime] failed to load module " << module_name <<
             ". Place the module in modules/ directory so the imports can be recovered" << std::endl;
@@ -242,7 +242,7 @@ void hooks::get_proc_address(const c_emulator_ctx *ctx) {
     } else {
         char buffer[64]{};
 
-        if (uc_mem_read(ctx->get_uc(), name_ptr, buffer, sizeof(buffer) - 1) == UC_ERR_OK) {
+        if (ctx->read_memory(name_ptr, buffer, sizeof(buffer) - 1) == e_emulator_error::k_ok) {
             function_name = buffer;
             address = ctx->get_imports()->resolve_import(module_handle, function_name);
         }
@@ -346,7 +346,7 @@ void hooks::get_command_line_a(c_emulator_ctx *ctx) {
     const auto str_location = ctx->allocate_storage(0x100);
 
     const std::string command_line = R"("C:\bebra.exe")";
-    uc_mem_write(ctx->get_uc(), str_location, command_line.data(), command_line.length());
+    ctx->write_memory(str_location, command_line.data(), command_line.length());
 
     ctx->set_result(str_location);
 }
@@ -355,7 +355,7 @@ void hooks::get_command_line_w(c_emulator_ctx *ctx) {
     const auto str_location = ctx->allocate_storage(0x100);
 
     constexpr char16_t command_line[] = uR"("C:\bebra.exe")";
-    uc_mem_write(ctx->get_uc(), str_location, command_line, sizeof(command_line));
+    ctx->write_memory(str_location, command_line, sizeof(command_line));
 
     ctx->set_result(str_location);
 }
@@ -462,8 +462,8 @@ void hooks::map_view_of_file(c_emulator_ctx *ctx) {
         return;
     }
 
-    if (uc_mem_protect(ctx->get_uc(), base, size, UC_PROT_READ | (access & 3 ? UC_PROT_WRITE : 0) |
-        (access & 0x20 ? UC_PROT_EXEC : 0)) != UC_ERR_OK) {
+    if (ctx->protect_memory(base, size, k_permission_read | (access & 3 ? k_permission_write : 0) |
+        (access & 0x20 ? k_permission_execute : 0)) != e_emulator_error::k_ok) {
         //
         ctx->free_storage(base);
         write_last_error(ctx, 998);
@@ -476,7 +476,7 @@ void hooks::map_view_of_file(c_emulator_ctx *ctx) {
 }
 
 void hooks::get_file_attributes_ex(const c_emulator_ctx *ctx) {
-    ctx->set_result(0); // fixme? now returns FALSE for all calls, is this correct/reliable?
+    ctx->set_result(0);
 }
 
 void hooks::read_file(c_emulator_ctx *ctx) {
@@ -559,20 +559,39 @@ void hooks::create_thread(const c_emulator_ctx *ctx) {
     ctx->set_result(k_created_thread_handle);
 }
 
+void hooks::char_lower_w(c_emulator_ctx *ctx) {
+    const auto value = ctx->get_arg(0);
+    const auto lower = [](const char16_t c) {
+        return c >= u'A' && c <= u'Z' ? static_cast<char16_t>(c + (u'a' - u'A')) : c;
+    };
+
+    if (value <= UINT16_MAX) {
+        ctx->set_result(lower(static_cast<char16_t>(value)));
+        return;
+    }
+
+    for (auto address = value; const auto c = ctx->read<char16_t>(address).value(); address += sizeof(char16_t)) {
+        if (!ctx->write<char16_t>(address, lower(c))) {
+            throw std::runtime_error("CharLowerW: failed to write string");
+        }
+    }
+    ctx->set_result(value);
+}
+
 void hooks::message_box_ex_w(const c_emulator_ctx *ctx) {
     const auto title_ptr = ctx->get_arg(2);
     const auto text_ptr = ctx->get_arg(1);
 
     char16_t title_buffer[256]{}, text_buffer[512]{};
 
-    if (title_ptr && uc_mem_read(ctx->get_uc(), title_ptr, title_buffer,
-        sizeof(title_buffer) - sizeof(char16_t)) != UC_ERR_OK) {
+    if (title_ptr && ctx->read_memory(title_ptr, title_buffer,
+        sizeof(title_buffer) - sizeof(char16_t)) != e_emulator_error::k_ok) {
         //
         throw std::runtime_error("MessageBoxExW: failed to read title");
     }
 
-    if (text_ptr && uc_mem_read(ctx->get_uc(), text_ptr, text_buffer,
-        sizeof(text_buffer) - sizeof(char16_t)) != UC_ERR_OK) {
+    if (text_ptr && ctx->read_memory(text_ptr, text_buffer,
+        sizeof(text_buffer) - sizeof(char16_t)) != e_emulator_error::k_ok) {
         //
         throw std::runtime_error("MessageBoxExW: failed to read text");
     }
@@ -596,14 +615,14 @@ void hooks::message_box_ex_a(const c_emulator_ctx *ctx) {
 
     char title_buffer[256]{}, text_buffer[512]{};
 
-    if (title_ptr && uc_mem_read(ctx->get_uc(), title_ptr, title_buffer,
-        sizeof(title_buffer) - sizeof(char16_t)) != UC_ERR_OK) {
+    if (title_ptr && ctx->read_memory(title_ptr, title_buffer,
+        sizeof(title_buffer) - sizeof(char16_t)) != e_emulator_error::k_ok) {
         //
         throw std::runtime_error("MessageBoxExA: failed to read title");
     }
 
-    if (text_ptr && uc_mem_read(ctx->get_uc(), text_ptr, text_buffer,
-        sizeof(text_buffer) - sizeof(char16_t)) != UC_ERR_OK) {
+    if (text_ptr && ctx->read_memory(text_ptr, text_buffer,
+        sizeof(text_buffer) - sizeof(char16_t)) != e_emulator_error::k_ok) {
         //
         throw std::runtime_error("MessageBoxExA: failed to read text");
     }
@@ -709,8 +728,8 @@ void hooks::nt_query_system_information(const c_emulator_ctx *ctx) {
             constexpr uint32_t required_length = sizeof(info);
 
             if (return_length_buffer) {
-                if (uc_mem_write(ctx->get_uc(), return_length_buffer, &required_length,
-                    sizeof(required_length)) != UC_ERR_OK) {
+                if (ctx->write_memory(return_length_buffer, &required_length,
+                    sizeof(required_length)) != e_emulator_error::k_ok) {
                     //
                     nt_status = 0xC0000005; // STATUS_ACCESS_VIOLATION
                 }
@@ -720,7 +739,7 @@ void hooks::nt_query_system_information(const c_emulator_ctx *ctx) {
                 nt_status = 0xC0000004; // STATUS_INFO_LENGTH_MISMATCH
             }
 
-            if (uc_mem_write(ctx->get_uc(), sys_info_buffer, &info, sizeof(info)) != UC_ERR_OK) {
+            if (ctx->write_memory(sys_info_buffer, &info, sizeof(info)) != e_emulator_error::k_ok) {
                 nt_status = 0xC0000005; // STATUS_ACCESS_VIOLATION
             }
         };
@@ -738,7 +757,6 @@ void hooks::nt_query_system_information(const c_emulator_ctx *ctx) {
 }
 
 void hooks::nt_protect_virtual_memory(const c_emulator_ctx *ctx) {
-    const auto uc = ctx->get_uc();
 
     const auto base_address_ptr = ctx->get_arg(1);
     const auto region_size_ptr = ctx->get_arg(2);
@@ -750,8 +768,8 @@ void hooks::nt_protect_virtual_memory(const c_emulator_ctx *ctx) {
     uint64_t size = 0;
     const auto old_prot_ptr = ctx->get_arg(4);
 
-    if (uc_mem_read(uc, base_address_ptr, &address, ptr_size) != UC_ERR_OK ||
-        uc_mem_read(uc, region_size_ptr, &size, ptr_size) != UC_ERR_OK) {
+    if (ctx->read_memory(base_address_ptr, &address, ptr_size) != e_emulator_error::k_ok ||
+        ctx->read_memory(region_size_ptr, &size, ptr_size) != e_emulator_error::k_ok) {
         //
         ctx->set_result(0xC0000005);
         return;
@@ -927,4 +945,8 @@ void hooks::vm_enter(const c_emulator_ctx *ctx) {
     const auto vm_enter_address = ctx->get_pc();
 
     ctx->get_themida_unpacker()->on_original_pe_callback(vm_enter_address);
+}
+
+void hooks::cor_main(c_emulator_ctx *ctx) {
+    ctx->get_themida_unpacker()->on_clr_entry();
 }

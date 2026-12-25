@@ -23,6 +23,7 @@ namespace {
         std::string m_unpacked_runtime_output_path;
 
         bool m_skip_startup = false;
+        bool m_fast = false;
     };
 
 }
@@ -47,6 +48,7 @@ int main(int argc, char *argv[]) {
                     "  --vms-file <path>        VM entries JSON (default: <name>.vms.json)\n"
                     "  --license-file <path>    WinLicense protected application's license file (usually .dat)\n"
                     "  --vm-depth <0..65535>    Virtualization layers to explore (default: 0)\n"
+                    "  --fast                   Use x86rc-emu instead of unicorn (faster execution)\n"
                     "  --no-imp                 Skip imports lookup\n"
                     "  --no-startup             Only unpack the initial boot stage\n"
                     "  --no-vm-lookup           Skip virtual machines lookup\n"
@@ -89,6 +91,8 @@ int main(int argc, char *argv[]) {
 
                     options.m_max_nested_vms = depth;
                 }
+            } else if (!positional_only && arg == "--fast") {
+                options.m_fast = true;
             } else if (!positional_only && arg == "--no-imp") {
                 options.m_skip_imports = true;
             } else if (!positional_only && arg == "--no-startup") {
@@ -161,7 +165,7 @@ int main(int argc, char *argv[]) {
                 throw std::runtime_error("failed to read license file: " + options.m_license_path);
             }
 
-            license_file.resize(static_cast<uint32_t>(size));
+            license_file.resize(size);
             license.seekg(0);
 
             if (!license_file.empty() && !license.read(reinterpret_cast<char*>(license_file.data()), size)) {
@@ -215,12 +219,16 @@ int main(int argc, char *argv[]) {
 
     start = std::chrono::high_resolution_clock::now();
 
-    // setup unicorn
+    // setup emulator context and backend (unicorn or x86rc-emu)
     try {
+        const auto backend = options.m_fast ? e_emulator_backend::k_x86rc : get_default_emulator_backend();
+
         emulator = std::make_shared<c_emulator>(
             pe_image->is_x64() ? e_architecture::k_amd64 : e_architecture::k_x86,
             input_path.ends_with(".sys") ? e_platform::k_windows_driver : e_platform::k_windows,
-            memory_manager);
+            memory_manager, backend);
+
+        std::cout << "[emulator] selected backend: " << (backend == e_emulator_backend::k_x86rc ? "x86rc-emu" : "unicorn") << std::endl;
 
         emulator_ctx = emulator->create_context();
         emulator_ctx->set_file_sources(input_path, options.m_license_path, std::move(license_file));
@@ -339,8 +347,17 @@ int main(int argc, char *argv[]) {
                 }
             },
             {
+                "mscoree.dll",
+                {
+                    { "_CorDllMain", { hooks::cor_main, 3 } },
+                    { "_CorExeMain", { hooks::cor_main, 0 } },
+                    { "_CorExeMain2", { hooks::cor_main, 5 } },
+                }
+            },
+            {
                 "user32.dll",
                 {
+                    { "CharLowerW", { hooks::char_lower_w, 1 } },
                     { "MessageBoxExW", { hooks::message_box_ex_w, 5 } }, // never called unless there's an error
                     { "MessageBoxExA", { hooks::message_box_ex_w, 5 } }, // never called unless there's an error
 
@@ -430,7 +447,7 @@ int main(int argc, char *argv[]) {
                 const auto iat_entry_va = iat_entry_orig_va - pe_image->get_image_base() + memory_manager->get_image_base();
 
                 memory_manager->write_memory(iat_entry_va, iat_entry);
-                uc_mem_write(emulator_ctx->get_uc(), iat_entry_va, iat_entry.data(), iat_entry.size());
+                emulator_ctx->write_memory(iat_entry_va, iat_entry.data(), iat_entry.size());
             }
         }
     } catch (std::runtime_error &e) {
@@ -486,14 +503,14 @@ int main(int argc, char *argv[]) {
 
     // find all Themida entry points and decompress the VMs (if applicable)
     try {
-        if (!options.m_skip_startup && !options.m_skip_vm_lookup) {
+        if (!options.m_skip_startup && !options.m_skip_vm_lookup && !unpacker->is_dotnet()) {
             unpacker->decompress_vms();
+
+            std::cout << std::endl;
         }
     } catch (std::runtime_error &e) {
         std::cerr << "[unthemidator] failed to decompress VMs: " << e.what() << std::endl;
     }
-
-    std::cout << std::endl;
 
     start = std::chrono::high_resolution_clock::now();
 
@@ -502,14 +519,17 @@ int main(int argc, char *argv[]) {
 
     pe_builder->set_entry_rva(unpacker->get_oep_rva());
     pe_builder->set_imports(unpacker->get_recovered_imports());
-    pe_builder->set_tls_callbacks(unpacker->get_tls_callbacks());
 
-    if (!options.m_skip_loader) {
+    if (!unpacker->is_dotnet()) {
+        pe_builder->set_tls_callbacks(unpacker->get_tls_callbacks());
+    }
+
+    if (!options.m_skip_loader && !unpacker->is_dotnet()) {
         pe_builder->set_loader_shellcode(unpacker->get_loader_shellcode());
     }
 
     try {
-        pe_builder->build(*emulator_ctx);
+        pe_builder->build(*emulator_ctx, unpacker->is_dotnet());
 
         // save rebuilt PE file
         const auto &bin = pe_builder->get_built_pe();
@@ -558,10 +578,13 @@ int main(int argc, char *argv[]) {
     end = std::chrono::high_resolution_clock::now();
     duration = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
 
-    std::cout << "[unthemidator] PE built in " << duration <<
-        " ms, saved unpacked PE file: " << output_path << std::endl;
-
+    std::cout << "[unthemidator] PE built in " << duration << " ms, saved unpacked PE file: " << output_path << std::endl;
     std::cout << "[unthemidator] Detected Themida version: " << unpacker->get_themida_version() << std::endl;
+
+    if (unpacker->is_dotnet()) {
+        std::cout << "[unthemidator] target is .NET binary, runtime: " <<
+            unpacker->get_net_rt_version() << std::endl;
+    }
 
     if (argc == 1) {
         std::cout << std::endl << "[unthemidator] press any key to exit..." << std::endl;

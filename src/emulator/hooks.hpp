@@ -40,6 +40,7 @@ namespace hooks {
 
     void message_box_ex_w(const c_emulator_ctx *ctx);
     void message_box_ex_a(const c_emulator_ctx *ctx);
+    void char_lower_w(c_emulator_ctx *ctx);
 
     void nt_query_information_process(c_emulator_ctx *ctx);
     void nt_query_system_information(const c_emulator_ctx *ctx);
@@ -61,6 +62,8 @@ namespace hooks {
 
     void dummy_function(const c_emulator_ctx *ctx);
     void dummy_true_function(const c_emulator_ctx *ctx);
+
+    void cor_main(c_emulator_ctx *ctx);
 
     void vm_enter(const c_emulator_ctx *ctx);
 

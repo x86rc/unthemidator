@@ -1,7 +1,7 @@
 #ifndef UNTHEMIDATOR_EMULATOR_CTX_HPP
 #define UNTHEMIDATOR_EMULATOR_CTX_HPP
 
-#include <unicorn/unicorn.h>
+#include "c_emulator_backend.hpp"
 #include <functional>
 #include <optional>
 #include <unordered_set>
@@ -11,11 +11,12 @@
 #include "../memory/c_memory.hpp"
 #include "c_imports.hpp"
 
-using code_callback_t = void(uc_engine *uc, uint64_t address, uint32_t size);
-using mem_callback_t = void(uc_engine *uc, uc_mem_type type, uint64_t address, int size, int64_t value);
+class c_emulator_ctx;
+
+using code_callback_t = void(c_emulator_ctx *ctx, uint64_t address, uint32_t size);
+using mem_callback_t = void(c_emulator_ctx *ctx, e_memory_access type, uint64_t address, int size, int64_t value);
 
 class c_emulator;
-class c_emulator_ctx;
 class c_memory_manager;
 class c_memory;
 class c_themida_unpacker;
@@ -29,14 +30,21 @@ struct s_hooked_function {
 
 class c_emulator_ctx {
 public:
-    explicit c_emulator_ctx(c_emulator* emulator, uc_engine* uc, const std::shared_ptr<c_memory_manager>& memory_manager);
+    explicit c_emulator_ctx(c_emulator* emulator, std::unique_ptr<c_emulator_backend> backend, const std::shared_ptr<c_memory_manager>& memory_manager);
     ~c_emulator_ctx();
 
     [[nodiscard]] e_architecture get_arch() const;
-    [[nodiscard]] uc_engine* get_uc() const;
+
+    e_emulator_error read_memory(uint64_t address, void *data, size_t size) const;
+    e_emulator_error write_memory(uint64_t address, const void *data, size_t size) const;
+
+    [[nodiscard]] e_emulator_error map_memory(uint64_t address, uint64_t size, uint32_t permissions) const;
+    [[nodiscard]] e_emulator_error unmap_memory(uint64_t address, uint64_t size) const;
+    [[nodiscard]] e_emulator_error protect_memory(uint64_t address, uint64_t size, uint32_t permissions) const;
 
     [[nodiscard]] std::shared_ptr<c_memory> get_memory() const;
     [[nodiscard]] std::shared_ptr<c_imports> get_imports() const;
+
     [[nodiscard]] const std::vector<uint8_t>& get_original_file_mapping() const;
 
     struct s_file_handle {
@@ -59,8 +67,8 @@ public:
     void set_themida_unpacker(c_themida_unpacker* unpacker);
     [[nodiscard]] c_themida_unpacker* get_themida_unpacker() const;
 
-    [[nodiscard]] uint64_t get_x86_reg_value(uc_x86_reg reg) const;
-    void set_x86_reg_value(uc_x86_reg reg, uint64_t value) const;
+    [[nodiscard]] uint64_t get_x86_reg_value(e_x86_register reg) const;
+    void set_x86_reg_value(e_x86_register reg, uint64_t value) const;
 
     [[nodiscard]] uint64_t get_arg(uint32_t index) const;
     void set_arg(uint32_t index, uint64_t value);
@@ -69,7 +77,7 @@ public:
     void add_hook(uint64_t address, const std::string &name, const std::function<void(c_emulator_ctx*)> &hook, uint32_t arg_count = 0);
     void remove_hook(uint64_t address);
 
-    void add_mem_hook(uc_hook_type hook_type, std::function<mem_callback_t> callback, uint64_t start_address, uint64_t end_address);
+    void add_mem_hook(e_memory_hook kind, std::function<mem_callback_t> callback, uint64_t start_address, uint64_t end_address);
     void remove_mem_hook(uint64_t address);
 
     struct s_process_snapshot {
@@ -94,10 +102,7 @@ public:
         static_assert(std::is_trivially_copyable_v<T>, "read<T> requires a trivially copyable type");
 
         T value{};
-        if (c_memory::overlaps_shared_data(address, sizeof(T))) {
-            (void)get_memory()->get_shared_data();
-        }
-        if (uc_mem_read(m_uc, address, &value, sizeof(T)) != UC_ERR_OK) {
+        if (read_memory(address, &value, sizeof(T)) != e_emulator_error::k_ok) {
             return std::nullopt;
         }
 
@@ -112,7 +117,7 @@ public:
             return false;
         }
 
-        if (uc_mem_write(m_uc, address, &value, sizeof(T)) != UC_ERR_OK) {
+        if (write_memory(address, &value, sizeof(T)) != e_emulator_error::k_ok) {
             return false;
         }
 
@@ -120,14 +125,16 @@ public:
     }
 
     void single_step(std::function<mem_callback_t> on_mem = nullptr);
-
     void stop(uint64_t address);
+    void pause() const;
     void return_from_call(uint32_t arg_count);
 
     [[nodiscard]] bool is_stopped() const { return m_stop_requested; }
+    [[nodiscard]] bool is_emulating() const { return m_emulation_depth > 0; }
     [[nodiscard]] bool stops_on_import() const { return m_stop_on_import; }
 
     void set_stop_on_import(const bool enabled) { m_stop_on_import = enabled; }
+    void require_clr_support();
 
     void run(uint64_t start, uint64_t end = 0, std::function<code_callback_t> on_code = nullptr,
         std::function<mem_callback_t> on_mem = nullptr);
@@ -160,19 +167,19 @@ private:
 
     std::map<uint64_t, s_virtual_allocation> m_virtual_allocations{};
 
-    static bool fetch_prot_callback(uc_engine *uc, uc_mem_type type, uint64_t address, int size, int64_t value, c_emulator_ctx* ctx);
-    [[nodiscard]] uc_err emulate(uint64_t start, uint64_t end, size_t count);
+    bool on_invalid_memory(e_memory_access type, uint64_t address, size_t size);
+    [[nodiscard]] e_emulator_error emulate(uint64_t start, uint64_t end, size_t count);
 
     std::optional<uint64_t> m_hook_resume;
     bool m_stop_requested = false;
     bool m_stop_on_import = false;
     size_t m_emulation_depth = 0;
 
-    uc_engine *m_uc;
+    std::unique_ptr<c_emulator_backend> m_backend;
     c_emulator *m_emulator;
 
-    uc_hook m_int_trace{}, m_cpuid_trace{}, m_fetch_trace{}, m_prot_trace{}, m_syscall_trace{};
-    uc_hook m_shared_data_trace{};
+    size_t m_int_trace{}, m_cpuid_trace{}, m_invalid_trace{}, m_syscall_trace{};
+    size_t m_shared_data_trace{};
 
     std::shared_ptr<c_memory_manager> m_memory_manager;
     std::shared_ptr<c_imports> m_imports;
@@ -189,17 +196,11 @@ private:
     std::vector<uint8_t> m_license_file{};
     std::unordered_map<uint64_t, s_file_handle> m_file_handles{};
 
-    uint64_t m_exception_stack = 0;
     uint64_t m_exception_return_address = 0;
 
     c_themida_unpacker *m_themida_unpacker = nullptr;
 
-    struct s_mem_hook {
-        uc_hook m_trace{};
-        std::function<mem_callback_t> m_hook = nullptr;
-    };
-
-    std::unordered_map<uint64_t, s_mem_hook> m_mem_hooks{};
+    std::unordered_map<uint64_t, size_t> m_mem_hooks{};
 };
 
 #endif //UNTHEMIDATOR_EMULATOR_CTX_HPP

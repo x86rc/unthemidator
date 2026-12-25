@@ -8,7 +8,7 @@ Unthemidator does **NOT** run the binary, nor does it call any APIs or execute s
 on the host machine.
 
 Unthemidator works with all kinds of Windows binaries (dll, exe, sys and others) in both x86 (32-bit) 
-and x86_64 / amd64 (64-bit) variations.
+and x86_64 / amd64 (64-bit) variations. It also supports unpacking of .NET binaries across all .NET runtime versions.
 
 After unpacking, a full PE rebuild is performed, making the unpacked binary runnable and debuggable.
 
@@ -18,6 +18,7 @@ Themida / Code Virtualizer virtual machines used in binaries.
 ## Features
 
 - [x] Full PE unpacking
+- [x] .NET binaries unpacking
 - [x] Resource unpacking
 - [x] Virtual machine decompression
 - [x] Import decryption and IAT restoration
@@ -48,6 +49,7 @@ Below is a complete overview of all unthemidator options.
 - `--imports-file` - name (or path) of the file to save information about imports to. Should be JSON. Defaults to `{program_name}.imports.json`
 - `--vms-file` - name (or path) of the file to save information about VM entry points to. Should be JSON. Defaults to `{program_name}.vms.json`
 - `--vm-depth` - for virtual machine research and virtual instruction tracing, how many virtualization layers should be single-stepped. Defaults to `0` - no VM exploration.
+- `--fast` - use x86rc-emu instead of the default Unicorn emulator backend (faster). .NET unpacking requires Unicorn.
 - `--no-imp` - skip import lookup
 - `--no-startup` - skip runtime startup processing. This will prevent ALL unpacking except the initial boot stage.
 - `--no-vm-lookup` - skip virtual machine lookup

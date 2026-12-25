@@ -37,6 +37,10 @@ uint64_t c_imports::load_module(std::string module_name) {
         return std::tolower(c);
     });
 
+    if (module_name == "mscoree.dll" && m_emulator_ctx->is_emulating()) {
+        m_emulator_ctx->require_clr_support();
+    }
+
     if (const auto module = m_module_addresses.find(module_name); module != m_module_addresses.end()) {
         return module->second;
     }
@@ -117,14 +121,14 @@ uint64_t c_imports::load_module(std::string module_name) {
         case e_architecture::k_x86: {
             const auto new_base = static_cast<uint32_t>(image_base);
 
-            uc_mem_write(m_emulator_ctx->get_uc(), optional_header +
+            m_emulator_ctx->write_memory(optional_header +
                 offsetof(unthemidator::pe::s_optional_header_32, image_base), &new_base, sizeof(new_base));
 
             break;
         }
 
         case e_architecture::k_amd64: {
-            uc_mem_write(m_emulator_ctx->get_uc(), optional_header +
+            m_emulator_ctx->write_memory(optional_header +
                 offsetof(unthemidator::pe::s_optional_header_64, image_base), &image_base, sizeof(image_base));
 
             break;
@@ -137,6 +141,7 @@ uint64_t c_imports::load_module(std::string module_name) {
     m_module_addresses.emplace(module_name, image_base);
     m_modules.emplace(image_base, module_name);
     m_exports_by_name.emplace(module_name, std::unordered_map<std::string, s_dummy_export>{});
+
     auto &module_exports = m_exports_by_name.at(module_name);
     module_exports.reserve(exports.size());
 
