@@ -48,7 +48,7 @@ int main(int argc, char *argv[]) {
                     "  --vms-file <path>        VM entries JSON (default: <name>.vms.json)\n"
                     "  --license-file <path>    WinLicense protected application's license file (usually .dat)\n"
                     "  --vm-depth <0..65535>    Virtualization layers to explore (default: 0)\n"
-                    "  --fast                   Use x86rc instead of unicorn\n"
+                    "  --fast                   Use x86rc-emu instead of unicorn (faster execution)\n"
                     "  --no-imp                 Skip imports lookup\n"
                     "  --no-startup             Only unpack the initial boot stage\n"
                     "  --no-vm-lookup           Skip virtual machines lookup\n"
@@ -165,7 +165,7 @@ int main(int argc, char *argv[]) {
                 throw std::runtime_error("failed to read license file: " + options.m_license_path);
             }
 
-            license_file.resize(static_cast<uint32_t>(size));
+            license_file.resize(size);
             license.seekg(0);
 
             if (!license_file.empty() && !license.read(reinterpret_cast<char*>(license_file.data()), size)) {
@@ -219,14 +219,16 @@ int main(int argc, char *argv[]) {
 
     start = std::chrono::high_resolution_clock::now();
 
-    // setup unicorn
+    // setup emulator context and backend (unicorn or x86rc-emu)
     try {
+        const auto backend = options.m_fast ? e_emulator_backend::k_x86rc : get_default_emulator_backend();
+
         emulator = std::make_shared<c_emulator>(
             pe_image->is_x64() ? e_architecture::k_amd64 : e_architecture::k_x86,
             input_path.ends_with(".sys") ? e_platform::k_windows_driver : e_platform::k_windows,
-            memory_manager, options.m_fast ? e_emulator_backend::k_x86rc : e_emulator_backend::k_unicorn);
+            memory_manager, backend);
 
-        std::cout << "[unthemidator] emulator: " << (options.m_fast ? "x86rc" : "unicorn") << std::endl;
+        std::cout << "[emulator] selected backend: " << (backend == e_emulator_backend::k_x86rc ? "x86rc-emu" : "unicorn") << std::endl;
 
         emulator_ctx = emulator->create_context();
         emulator_ctx->set_file_sources(input_path, options.m_license_path, std::move(license_file));

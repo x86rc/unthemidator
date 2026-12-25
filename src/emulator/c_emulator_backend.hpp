@@ -178,6 +178,9 @@ private:
     std::exception_ptr m_callback_error;
 };
 
+e_emulator_backend get_default_emulator_backend();
+std::unique_ptr<c_emulator_backend> make_emulator_backend(e_emulator_backend backend, e_architecture architecture);
+
 std::unique_ptr<c_emulator_backend> make_unicorn_backend(e_architecture architecture);
 std::unique_ptr<c_emulator_backend> make_x86rc_backend(e_architecture architecture);
 

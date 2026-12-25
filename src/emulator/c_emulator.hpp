@@ -12,7 +12,7 @@ class c_memory_manager;
 class c_emulator {
 public:
     explicit c_emulator(e_architecture architecture, e_platform platform,
-        const std::shared_ptr<c_memory_manager> &memory_manager, e_emulator_backend backend = e_emulator_backend::k_unicorn);
+        const std::shared_ptr<c_memory_manager> &memory_manager, e_emulator_backend backend = get_default_emulator_backend());
 
     [[nodiscard]] std::shared_ptr<c_emulator_ctx> create_context();
     [[nodiscard]] e_architecture get_arch() const;

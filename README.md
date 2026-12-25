@@ -48,7 +48,7 @@ Below is a complete overview of all unthemidator options.
 - `--imports-file` - name (or path) of the file to save information about imports to. Should be JSON. Defaults to `{program_name}.imports.json`
 - `--vms-file` - name (or path) of the file to save information about VM entry points to. Should be JSON. Defaults to `{program_name}.vms.json`
 - `--vm-depth` - for virtual machine research and virtual instruction tracing, how many virtualization layers should be single-stepped. Defaults to `0` - no VM exploration.
-- `--fast` - use x86rc-emu instead of the default Unicorn backend
+- `--fast` - use x86rc-emu instead of the default Unicorn emulator backend (faster)
 - `--no-imp` - skip import lookup
 - `--no-startup` - skip runtime startup processing. This will prevent ALL unpacking except the initial boot stage.
 - `--no-vm-lookup` - skip virtual machine lookup

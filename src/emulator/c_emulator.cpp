@@ -105,8 +105,7 @@ c_emulator::c_emulator(const e_architecture architecture, const e_platform platf
 }
 
 std::shared_ptr<c_emulator_ctx> c_emulator::create_context() {
-    auto backend = m_backend == e_emulator_backend::k_unicorn ?
-        make_unicorn_backend(m_architecture) : make_x86rc_backend(m_architecture);
+    auto backend = make_emulator_backend(m_backend, m_architecture);
 
     const auto& shared_data = m_memory_manager->get_shared_data();
 
