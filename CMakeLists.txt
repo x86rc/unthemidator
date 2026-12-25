@@ -100,3 +100,30 @@ add_custom_command(TARGET unthemidator POST_BUILD
         "$<TARGET_FILE_DIR:unthemidator>"
         COMMENT "Copying static files..."
 )
+
+include(CTest)
+
+if (BUILD_TESTING)
+    add_executable(unthemidator_tests
+            tests/test_ordinal_exports.cpp
+            src/emulator/c_imports.cpp
+            src/pe/c_pe_image.cpp
+            src/pe/pe_utils.cpp
+    )
+
+    target_include_directories(unthemidator_tests PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+            ${CMAKE_CURRENT_SOURCE_DIR}/dependencies/unicorn/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/dependencies/zydis/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/dependencies/zydis/dependencies/zycore/include
+    )
+
+    target_link_libraries(unthemidator_tests PRIVATE project_warnings)
+    target_compile_features(unthemidator_tests PRIVATE cxx_std_20)
+
+    file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/test-work)
+
+    add_test(NAME unthemidator_tests
+            COMMAND unthemidator_tests
+            WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/test-work)
+endif()
