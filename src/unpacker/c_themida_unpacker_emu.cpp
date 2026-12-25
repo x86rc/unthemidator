@@ -29,10 +29,10 @@ void c_themida_unpacker::run_virtual_instruction(const uint64_t address) {
         uint64_t run_until = 0;
 
         m_emulator_ctx->run(m_emulator_ctx->get_pc(), run_until, nullptr,
-            [&](uc_engine* uc, const uc_mem_type mem_type, const uint64_t addr,
+            [&](const c_emulator_ctx* ctx, const e_memory_access mem_type, const uint64_t addr,
                 const int, const int64_t value) -> void {
                 //
-                if (mem_type != UC_MEM_WRITE) {
+                if (mem_type != e_memory_access::k_write) {
                     return;
                 }
 
@@ -51,7 +51,7 @@ void c_themida_unpacker::run_virtual_instruction(const uint64_t address) {
                     throw std::runtime_error("bad function - can't disassemble to return from vm exit handler");
                 }
 
-                uc_emu_stop(uc);
+                ctx->pause();
 
                 run_until = image_base + disassembled->m_basic_blocks.at(
                     *disassembled->m_final_block_ids.begin()).m_instructions.rbegin()->m_rva;
@@ -85,10 +85,10 @@ void c_themida_unpacker::run_virtual_instruction(const uint64_t address) {
     if (!m_vm_instances.empty()) {
         const auto &vm_instance = m_vm_instances.back();
 
-        on_mem = [&exited_vm, vm_instance](uc_engine*, const uc_mem_type mem_type, const uint64_t addr, const int,
+        on_mem = [&exited_vm, vm_instance](c_emulator_ctx*, const e_memory_access mem_type, const uint64_t addr, const int,
             const int64_t value) -> void {
             //
-            if (mem_type != UC_MEM_WRITE || addr != vm_instance->m_vm_ctx + vm_instance->m_is_in_vm_offset) {
+            if (mem_type != e_memory_access::k_write || addr != vm_instance->m_vm_ctx + vm_instance->m_is_in_vm_offset) {
                 return;
             }
 
@@ -237,7 +237,7 @@ bool c_themida_unpacker::run_vm_entry_setup(const uint64_t address) {
     }
 
     // single step onto the next instruction, figure out is_in_vm field's offset
-    m_emulator_ctx->single_step([&](uc_engine*, const uc_mem_type, const uint64_t addr, const int, const int64_t) -> void {
+    m_emulator_ctx->single_step([&](c_emulator_ctx*, const e_memory_access, const uint64_t addr, const int, const int64_t) -> void {
         vm_instance->m_is_in_vm_offset = static_cast<uint32_t>(addr - vm_instance->m_vm_ctx);
     });
 
@@ -264,7 +264,7 @@ void c_themida_unpacker::run_decompression_stub(const s_themida_vm_trampoline &t
         const auto address = m_memory_manager->get_image_base() + section.virtual_address;
 
         std::vector<uint8_t> region_dump(section.virtual_size, 0);
-        uc_mem_read(m_emulator_ctx->get_uc(), address, region_dump.data(), region_dump.size());
+        m_emulator_ctx->read_memory(address, region_dump.data(), region_dump.size());
         m_memory_manager->write_memory(address, region_dump);
     }
 }

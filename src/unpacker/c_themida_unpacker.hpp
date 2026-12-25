@@ -30,7 +30,7 @@ public:
     [[nodiscard]] std::string get_themida_version() const;
 
     [[nodiscard]] bool is_dotnet() const { return m_is_dotnet; }
-    [[nodiscard]] const std::string& get_net_rt_version() const { return m_net_runtime_version.value_or("unknown"); }
+    [[nodiscard]] std::string get_net_rt_version() const { return m_net_runtime_version.value_or("unknown"); }
 
     // helper functions, for internal use
     void on_region_save(uint64_t address, uint32_t size);

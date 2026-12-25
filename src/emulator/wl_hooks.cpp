@@ -218,7 +218,7 @@ void hooks::sh_get_special_folder_path_w(const c_emulator_ctx *ctx) {
 
     const auto bytes = (path.size() + 1) * sizeof(char16_t);
     ctx->set_result(output && !c_memory::overlaps_shared_data(output, bytes) &&
-                    uc_mem_write(ctx->get_uc(), output, path.c_str(), bytes) == UC_ERR_OK);
+                    ctx->write_memory(output, path.c_str(), bytes) == e_emulator_error::k_ok);
 }
 
 void hooks::get_volume_information_a(c_emulator_ctx *ctx) {
@@ -238,8 +238,8 @@ void hooks::get_volume_information_a(c_emulator_ctx *ctx) {
         return;
     }
 
-    if ((volume_buffer && uc_mem_write(ctx->get_uc(), volume_buffer, volume_name, sizeof(volume_name)) != UC_ERR_OK) ||
-        (file_system_buffer && uc_mem_write(ctx->get_uc(), file_system_buffer, file_system, sizeof(file_system)) != UC_ERR_OK) ||
+    if ((volume_buffer && ctx->write_memory(volume_buffer, volume_name, sizeof(volume_name)) != e_emulator_error::k_ok) ||
+        (file_system_buffer && ctx->write_memory(file_system_buffer, file_system, sizeof(file_system)) != e_emulator_error::k_ok) ||
         (serial_number && !ctx->write<uint32_t>(serial_number, 0x12345678)) ||
         (max_component_length && !ctx->write<uint32_t>(max_component_length, 255)) ||
         (file_system_flags && !ctx->write<uint32_t>(file_system_flags, 0x0000000E))) {
@@ -257,7 +257,7 @@ void hooks::get_current_dir(const c_emulator_ctx *ctx) {
     const auto path = std::u16string(u"\\C:\\bebra.exe");
 
     const auto buff_ptr = ctx->get_arg(1);
-    uc_mem_write(ctx->get_uc(), buff_ptr, path.data(), path.length() * sizeof(char16_t));
+    ctx->write_memory(buff_ptr, path.data(), path.length() * sizeof(char16_t));
 
     ctx->set_result(path.length() * sizeof(char16_t) + 2);
 }
@@ -266,7 +266,7 @@ void hooks::get_module_filename(const c_emulator_ctx *ctx) {
     const auto path = std::u16string(u"\\C:\\");
 
     const auto buff_ptr = ctx->get_arg(1);
-    uc_mem_write(ctx->get_uc(), buff_ptr, path.data(), path.length() * sizeof(char16_t));
+    ctx->write_memory(buff_ptr, path.data(), path.length() * sizeof(char16_t));
 
     ctx->set_result(path.length() * sizeof(char16_t) + 2);
 }
