@@ -588,6 +588,17 @@ void c_pe_builder::build_tls() {
     const auto [virtual_address, size] = read_at<s_data_directory>(mapped,
         optional_offset + directories_offset + k_directory_entry_tls * sizeof(s_data_directory));
 
+    // The current fixer is a no-op callback. Do not add TLS to an image that
+    // had none when there are no recovered callbacks to run.
+    const std::vector<uint8_t> noop_fixer = is_x64
+        ? std::vector<uint8_t>{ 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3 }
+        : std::vector<uint8_t>{ 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC2, 0x0C, 0x00 };
+    if (!virtual_address && m_tls_callbacks.empty() &&
+        (m_loader_shellcode.empty() || m_loader_shellcode == noop_fixer)) {
+        set_data_directory(k_directory_entry_tls, 0, 0);
+        return;
+    }
+
     std::vector<uint8_t> tls(directory_size, 0);
     std::vector<uint64_t> callbacks{};
 
